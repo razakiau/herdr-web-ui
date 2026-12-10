@@ -1011,4 +1011,44 @@ describe("a chat read moves only what changed (ZAC-340)", () => {
     expect(again.turns).toEqual(chat.turns.slice(40));
     expect(again.commands).toEqual(chat.commands);
   });
+
+  it("a busy chat's polls bring its running turn's new parts alone, rebuilt to the full read; a read without them falls back to the whole turn (ZAC-340 part 3)", async () => {
+    setHostReadStore(null);
+    const tool = (i: number, running = false) => ({ kind: "tool", name: "Run", summary: `FICTIONAL ${i}`, input: `fictional ${i}`, output: running ? "" : `FICTIONAL out ${i} `.repeat(50), ...(running ? { state: "running" } : {}) });
+    const working = (done: number): HostChatRead => ({
+      ...full(3, "unused"), base: undefined, commands_hash: undefined, busy: true, status: "working",
+      turns: [...full(2, "unused").turns, { role: "user", parts: [{ kind: "text", text: "FICTIONAL go" }] }, { role: "assistant", parts: [...Array.from({ length: done }, (_, i) => tool(i)), tool(done, true), { kind: "text", text: `FICTIONAL ${done}` }] }] as HostChatRead["turns"],
+    });
+    let chat = working(3);
+    const asked: URLSearchParams[] = [];
+    const sizes: number[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const query = new URL(String(input), "http://x").searchParams;
+      asked.push(query);
+      const json = JSON.stringify(chatAnswer(chat, query));
+      sizes.push(json.length);
+      return new Response(json, { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const whole = (read: HostChatRead, query: Record<string, string> = { live: "1" }) => { const { commands_deferred: _d, ...rest } = chatAnswer(read, new URLSearchParams(query)) as HostChatRead; return rest; };
+    await fetchHostChat("desk", "s1", undefined, undefined, KEEP);
+    for (let done = 4; done < 9; done++) {
+      chat = working(done);
+      const read = await fetchHostChat("desk", "s1", undefined, undefined, KEEP);
+      expect(asked.at(-1)!.get("live")).toMatch(/^1\.\d+\./);
+      expect(read).toEqual(whole(chat));
+    }
+    // each poll moves the new call and the streaming text, never the turn's done calls again
+    expect(Math.max(...sizes.slice(2))).toBeLessThan(JSON.stringify(chat.turns.at(-1)).length);
+    // a server that ignores `live` (a bridge before bundle 1109): the whole turn, merged as before
+    const answers: HostChatRead[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const query = new URL(String(input), "http://x").searchParams;
+      query.delete("live");
+      answers.push(chatAnswer(chat, query) as HostChatRead);
+      return new Response(JSON.stringify(answers.at(-1)), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    chat = working(9);
+    expect(await fetchHostChat("desk", "s1", undefined, undefined, KEEP)).toEqual(whole(chat, {}));
+    expect(answers.at(-1)!.delta).toEqual({ from: 4 });
+  });
 });

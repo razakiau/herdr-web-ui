@@ -1280,6 +1280,70 @@ describe("host chat read and write routes", () => {
     expect(order).toEqual(["chat/turnCancelled", "disposeSession"]);
   });
 
+  // ZAC-366: VS Code 1.150's create_session (relationship currentSession) makes its chat INSIDE the
+  // session; archiving the session makes every chat in it read-only ("This session is archived and
+  // read-only"), so a default chat with another chat still open in it is not archived
+  describe("a session with a chat inside it (create_session's nested chat)", () => {
+    const nestedUri = `ahp-chat://${uuid(50)}/${Buffer.from(sessionUri(1)).toString("base64")}`;
+    const NESTED = "FICTIONAL the kit leaves the plugin";
+    type CatalogChat = NonNullable<SessionSummary["chats"]>[number];
+    const nesting = (nestedStatus: number, extra: CatalogChat[] = []) => rig({
+      sessions: [{ ...summary(1), chats: [
+        { resource: chatUri(1), title: "FICTIONAL_chat_1", status: 1, origin: { kind: "user" } },
+        { resource: nestedUri, title: NESTED, status: nestedStatus, origin: { kind: "tool", chat: chatUri(1), toolCallId: "tc-1" } },
+        ...extra,
+      ] as CatalogChat[] }, summary(2)],
+      chats: { [chatUri(1)]: chatState(1), [chatUri(2)]: chatState(2), [nestedUri]: { ...chatState(1), resource: nestedUri, title: NESTED } as ChatState },
+    });
+    const sessionArchived = (r: Rig) => actions(r.fake, "session/isArchivedChanged");
+
+    it("archiving the default chat with an open chat inside it is refused (409 nested_chats_open, naming it), and the session is not archived", async () => {
+      const r = await nesting(1);
+      const answer = await call(r, "/api/host-chats/chat/archive", { session: sessionUri(1), archived: true });
+      expect({ status: answer.status, code: answer.json.error?.code }).toEqual({ status: 409, code: "nested_chats_open" });
+      expect(answer.json.error.message).toBe(`"${NESTED}" is a chat inside this one; archiving this chat would make it read-only too. Archive that chat first.`);
+      expect(sessionArchived(r)).toEqual([]);
+      expect(actions(r.fake, "chat/isArchivedChanged")).toEqual([]);
+      // restoring is never refused
+      expect(await call(r, "/api/host-chats/chat/archive", { session: sessionUri(1), archived: false })).toEqual({ status: 200, json: { ok: true } });
+      // the chat inside is archived alone on its own channel (as a fork), and then the session may go
+      expect(await call(r, "/api/host-chats/chat/archive", { session: nestedUri, archived: true })).toEqual({ status: 200, json: { ok: true } });
+      await until("the catalog", () => (((r.conn.summaries()[0]!.chats ?? []).find((each) => each.resource === nestedUri)?.status ?? 0) & 64) !== 0);
+      expect(actions(r.fake, "chat/isArchivedChanged")).toEqual([{ channel: nestedUri, action: { type: "chat/isArchivedChanged", isArchived: true } }]);
+      expect(await call(r, "/api/host-chats/chat/archive", { session: sessionUri(1), archived: true })).toEqual({ status: 200, json: { ok: true } });
+      await until("archived", () => (r.conn.summaries().find((s) => s.resource === sessionUri(1))!.status & 64) !== 0);
+      expect(sessionArchived(r)).toEqual([
+        { channel: sessionUri(1), action: { type: "session/isArchivedChanged", isArchived: false } },
+        { channel: sessionUri(1), action: { type: "session/isArchivedChanged", isArchived: true } },
+      ]);
+    });
+
+    it("with the chat inside already archived (and only read-only or hidden workers beside it) the session is archived as before", async () => {
+      const r = await nesting(65, [
+        { resource: `ahp-chat://${uuid(51)}/x`, title: "FICTIONAL subagent", status: 1, origin: { kind: "tool", chat: chatUri(1), toolCallId: "tc-2" }, interactivity: "read-only" },
+        { resource: `ahp-chat://${uuid(52)}/x`, title: "FICTIONAL worker", status: 1, interactivity: "hidden" },
+      ] as CatalogChat[]);
+      expect(await call(r, "/api/host-chats/chat/archive", { session: sessionUri(1), archived: true })).toEqual({ status: 200, json: { ok: true } });
+      await until("archived", () => (r.conn.summaries().find((s) => s.resource === sessionUri(1))!.status & 64) !== 0);
+      expect(sessionArchived(r)).toEqual([{ channel: sessionUri(1), action: { type: "session/isArchivedChanged", isArchived: true } }]);
+    });
+
+    it("deleting the default chat (disposeSession, which tears down every chat in the session) is refused while a user's chat is inside it, archived or not", async () => {
+      const archived = await nesting(65);
+      const kept = await call(archived, "/api/host-chats/chat/delete", { session: sessionUri(1) });
+      expect({ status: kept.status, code: kept.json.error?.code }).toEqual({ status: 409, code: "nested_chats_open" });
+      expect(archived.fake.requests.filter((each) => each.method === "disposeSession")).toEqual([]);
+      const r = await nesting(1);
+      const answer = await call(r, "/api/host-chats/chat/delete", { session: sessionUri(1) });
+      expect({ status: answer.status, code: answer.json.error?.code }).toEqual({ status: 409, code: "nested_chats_open" });
+      expect(answer.json.error.message).toBe(`"${NESTED}" is a chat inside this one; deleting this chat would delete it too. Delete that chat first.`);
+      expect(r.fake.requests.filter((each) => each.method === "disposeSession" || each.method === "disposeChat")).toEqual([]);
+      // the chat inside itself is deleted alone, as a fork
+      expect(await call(r, "/api/host-chats/chat/delete", { session: nestedUri })).toEqual({ status: 200, json: { ok: true } });
+      expect(r.fake.requests.filter((each) => each.method === "disposeChat").map((each) => each.params)).toEqual([{ channel: nestedUri }]);
+    });
+  });
+
   it("the session actions take only a known Copilot session, and answer 503 with the host down", async () => {
     const other = "claude:/fictional-other";
     const r = await rig({
