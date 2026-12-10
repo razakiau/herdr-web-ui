@@ -3,6 +3,7 @@
  * import it without pulling in the server's AHP client.
  */
 import type { ConversationTurn, InteractivePrompt, FileEditKind } from "./protocol.ts";
+import type { HostChatBase } from "./host-chat-delta.ts";
 
 /** Where a bridge stands with its PC's agent host. */
 export type AgentHostState =
@@ -195,6 +196,33 @@ export interface HostChatRead {
   todos?: HostTodo[];
   /** changes when anything shown changes */
   signature: string;
+  /**
+   * A newest read's (no `before`) first `base.n` turns by their digest, and its commands' digest:
+   * sent back as `known` and `commands`, the next read skips what did not change
+   * (shared/host-chat-delta.ts). Absent from a bridge before ZAC-340 (CT 208's proxy adds them).
+   */
+  base?: HostChatBase;
+  commands_hash?: string;
+  /**
+   * this read's `turns` are the turns from `from` on: the ones before are the client's `known` prefix.
+   * With `at` and `parts` (an answer to `live`), they are the turns from `at` on, the first of them
+   * from its part `parts` on: the rest is the client's (HostChatLive)
+   */
+  delta?: { from: number; at?: number; parts?: number };
+  /** `commands` is left out: they are the ones the client's `commands` digest names */
+  commands_same?: true;
+  /**
+   * A first open's tail read (ZAC-340 part 2) leaves `commands` out to show sooner: the client
+   * holds none (`commands` is empty) and its next read, which sends no commands digest, brings them
+   */
+  commands_deferred?: true;
+  /**
+   * The turns start past the window's start, at its turn `offset` (a tail read, ZAC-340 part 2):
+   * the turns before are paged in (`page_before`). Absent: from the window's start.
+   */
+  offset?: number;
+  /** a delta against a base past the window's start: where the base's first turn (its anchor) is now */
+  anchor_at?: number;
 }
 
 /**

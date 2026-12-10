@@ -18,6 +18,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ActionType,
+  ChatInteractivity,
   ChatSourceKind,
   ChatInputAnswerState,
   ChatInputAnswerValueKind,
@@ -50,7 +51,7 @@ import {
   type SessionSummary,
   type StateAction,
 } from "@microsoft/agent-host-protocol";
-import type { AgentHostState, HostChatRow, HostChanges, HostChatCost, HostCommand, HostCostCall, HostLink, LinkKind } from "../../shared/host-chats.ts";
+import type { AgentHostState, HostChatRead, HostChatRow, HostChanges, HostChatCost, HostCommand, HostCostCall, HostLink, LinkKind } from "../../shared/host-chats.ts";
 import { cliSessionOf, defaultAgentSessionDirs, peerChatSdkOf, readSessionTodos, sdkSessionOf } from "./todos.ts";
 import { CostIndex, POLL_BYTES_PER_SCAN, POLL_READS_PER_TICK } from "./costs.ts";
 import { LinkIndex } from "./links.ts";
@@ -67,6 +68,7 @@ import { workOf } from "./artifacts.ts";
 import { digestOf } from "../goals/judge.ts";
 import { agentsFrom, ANSWER_REF, commandsFrom, currentQuestion, editKind, fileEditOf, pathOf, turnEdits, imageOf, modelOutputs, modelSelection, modelsFrom, openRequests, pendingToolCalls, PROVIDER, readFrom, rowsFrom, answerSettled, skillsFrom, subagentChats, toolOutputOf, type ReadContext } from "./chats.ts";
 import { AgentHostError } from "./connection.ts";
+import { chatAnswer, DELTA_HEADER, DELTA_LEVEL, WindowMoved } from "./chat-delta.ts";
 import type { AsyncAskStore, AsyncField, AsyncQuestion } from "./async-ask.ts";
 import { askHandoffText, HANDOFF_WAIT_MS, handoffJob, handoffRunning, startContinue, startHandoff, type HandoffDone } from "./handoff.ts";
 
@@ -614,7 +616,7 @@ async function readChat(call: Call): Promise<Response> {
   if (isWorker(call, session)) {
     const chat = await workerChat(call, session);
     // its questions and approvals are its parent's to show: a worker chat's read asks nothing
-    return jsonResponse({ ...readFrom(session, chat.title, chat, contextOf(call.host)), prompt: null });
+    return newestRead(call, { ...readFrom(session, chat.title, chat, contextOf(call.host)), prompt: null });
   }
   const before = call.url.searchParams.get("before");
   let { channel, chat } = await watched(call, session);
@@ -625,7 +627,19 @@ async function readChat(call: Call): Promise<Response> {
   }
   await followSubagents(call, session, chat);
   const skills = await sessionSkills(call.host, session);
-  return jsonResponse(readFrom(session, titleOf(call.host, session), call.host.chat(session) ?? chat, contextOf(call.host, session, skills, call.asks), restoredRead(call.host, session)));
+  const read = readFrom(session, titleOf(call.host, session), call.host.chat(session) ?? chat, contextOf(call.host, session, skills, call.asks), restoredRead(call.host, session));
+  return before ? jsonResponse(read) : newestRead(call, read);
+}
+
+/** A newest read (no `before`) with its `base`, and only what changed past the client's `known` (ZAC-340). */
+function newestRead(call: Call, read: HostChatRead): Response {
+  try {
+    return jsonResponse(chatAnswer(read, call.url.searchParams), 200, { [DELTA_HEADER]: DELTA_LEVEL });
+  } catch (error) {
+    // the page's first turn is gone from the window: the phone drops its older pages and reads again
+    if (error instanceof WindowMoved) return conflictResponse("history_changed", error.message);
+    throw error;
+  }
 }
 
 /** `session` and `ref` of an image or tool-output GET; the chat read the same way a chat GET reads it (its lease). */
@@ -2144,6 +2158,9 @@ async function markRead(call: Call): Promise<Response> {
   const isRead = flag(call.body["read"], "read");
   const { channel } = await watched(call, session);
   call.host.dispatch(channel, { type: ActionType.ChatIsReadChanged, isRead } as StateAction);
+  // a session's row reads its own flag: on a session the host had to restore for this call, the
+  // default chat's action never reached it (stayed unread, the 2026-11-20 Mac probe), the session's does
+  if (!isFork(call.host, session)) call.host.dispatch(session, { type: ActionType.SessionIsReadChanged, isRead } as StateAction);
   return jsonResponse({ ok: true });
 }
 
@@ -2151,8 +2168,36 @@ async function markArchived(call: Call): Promise<Response> {
   const session = sessionOf(call.body);
   const isArchived = flag(call.body["archived"], "archived");
   const { channel } = await watched(call, session);
+  if (isArchived && !isFork(call.host, session)) {
+    const inside = openChatsInside(call.host, session);
+    if (inside.length > 0) return nestedChatsOpen(inside, "archiving this chat would make {it} read-only too. Archive {that} first.");
+  }
   archive(call.host, session, channel, isArchived);
   return jsonResponse({ ok: true });
+}
+
+/**
+ * The other chats a user can still talk to in a session (ZAC-366): VS Code 1.150's create_session
+ * (relationship currentSession) makes its chat inside the session, beside the default one. The
+ * session's archived flag makes every chat in it read-only (the host's TurnAdmission: "This session
+ * is archived and read-only"): an archived chat, a read-only one (a subagent's) or a hidden worker
+ * loses nothing by it. disposeSession tears every chat in it down, an archived one too (`archivedToo`).
+ */
+function openChatsInside(host: AgentHost, session: string, archivedToo = false): string[] {
+  const summary = host.summaries().find((each) => each.resource === session);
+  if (!summary) return [];
+  return (summary.chats ?? [])
+    .filter((chat) => chat.resource !== summary.defaultChat && (archivedToo || ((chat.status ?? 0) & 64) === 0)
+      && chat.interactivity !== ChatInteractivity.ReadOnly && chat.interactivity !== ChatInteractivity.Hidden)
+    .map((chat) => chat.title.trim() || "Untitled chat");
+}
+
+/** 409 naming the chats inside a session that an action on its default chat would take down with it. */
+function nestedChatsOpen(titles: string[], consequence: string): Response {
+  const one = titles.length === 1;
+  const names = titles.map((title) => `"${title}"`).join(", ");
+  const words = consequence.replace("{it}", one ? "it" : "them").replace("{that}", one ? "that chat" : "those chats");
+  return conflictResponse("nested_chats_open", `${names} ${one ? "is a chat" : "are chats"} inside this one; ${words}`);
 }
 
 function archive(host: AgentHost, session: string, channel: string, isArchived: boolean): void {
@@ -2176,6 +2221,11 @@ async function deleteChat(call: Call): Promise<Response> {
   const session = sessionOf(call.body);
   connected(call.host);
   if (!known(call.host, session)) missing();
+  // disposeSession tears down every chat in the session: a user's chat inside it, archived or not, is not deleted with it
+  if (!isFork(call.host, session)) {
+    const inside = openChatsInside(call.host, session, true);
+    if (inside.length > 0) return nestedChatsOpen(inside, "deleting this chat would delete {it} too. Delete {that} first.");
+  }
   // a running turn is cancelled first; a listed chat the host will not open (an old one) is disposed all the same
   const open = await watched(call, session).catch((error: unknown) => {
     if (error instanceof Refusal && error.response.status === 404) return null;

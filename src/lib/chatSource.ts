@@ -11,7 +11,7 @@ import type { HostChatRead, HostEditDiff } from "../../shared/host-chats.ts";
 import { machinePath, paneStorageId } from "../../shared/machines.ts";
 import type { ConversationResponse, ConversationTurn } from "../../shared/protocol.ts";
 import { ApiError, getJson, type ConversationPageQuery } from "./api.ts";
-import { fetchHostChat, onHostChatMessage, onHostChatResume, resumeHost, watchHostChat } from "./hostChats.ts";
+import { fetchHostChat, fetchHostChatPage, firstHeldTurn, flushHostChat, storedHostChat, onHostChatMessage, onHostChatResume, resumeHost, watchHostChat } from "./hostChats.ts";
 import type { MachineApi } from "./machineContext.tsx";
 
 export interface ChatSource {
@@ -31,6 +31,8 @@ export interface ChatSource {
   resume?(): Promise<void>;
   /** host: one edit's two sides, by the ref its tool part lists it under */
   editDiff?(ref: string, signal?: AbortSignal): Promise<HostEditDiff>;
+  /** host: the newest page from the read this device kept (ZAC-340), shown until the network answers; null when none */
+  stored?(): Promise<ConversationResponse | null>;
 }
 
 /** A herdr pane's chat: the reads ChatView made before there were two sources. */
@@ -60,6 +62,24 @@ export interface HostChatSource extends ChatSource {
   last(): HostChatRead | null;
 }
 
+/** A kept read's signature as it is shown before the network answers: never one a network read has. */
+const storedSignature = (signature: string): string => `${signature}#stored`;
+
+/**
+ * The read a host chat's screen shows after `next` comes: an unchanged one keeps the object shown;
+ * a kept read shown before the network answered is always replaced (its signature is its own), and
+ * so is one whose commands were deferred.
+ */
+export const keepShownRead = (current: HostChatRead | null, next: HostChatRead): HostChatRead =>
+  // the signature does not cover the commands: a read that brings them deferred replaces one without
+  current !== null && current.signature === next.signature && current.commands_deferred === next.commands_deferred ? current : next;
+
+/** How many reads a host chat asks for at once while its commands stay deferred: then it waits for the next push. */
+export const COMMANDS_FOLLOW_UPS = 2;
+
+/** A cursor past a tail read's start: the page before the host turn of this id (never one the host gives). */
+const PAGE_CURSOR = "ovis-page:";
+
 const changed = (detail: string): ApiError => new ApiError("host-chats/chat", 409, detail, "history_changed");
 
 /**
@@ -82,7 +102,7 @@ const changed = (detail: string): ApiError => new ApiError("host-chats/chat", 40
  * A cursor not known, or whose turn the chat no longer has, answers 409 `history_changed`, as a
  * pane's does: ChatView drops the older pages and reads again. Its history is the session.
  */
-export function hostSource(machineId: string, session: string): HostChatSource {
+export function hostSource(machineId: string, session: string, options: { keep?: boolean } = {}): HostChatSource {
   const query = (ref: string): string => new URLSearchParams({ session, ref }).toString();
   /** the turn id each cursor's window started at */
   const starts = new Map<string, string | null>();
@@ -93,7 +113,11 @@ export function hostSource(machineId: string, session: string): HostChatSource {
   let lastPage: { from: string | undefined; signature: string; answer: ConversationResponse } | null = null;
   const readListeners = new Set<(read: HostChatRead) => void>();
   const changeListeners = new Set<() => void>();
-  const fetchRead = (before?: string): Promise<HostChatRead> => fetchHostChat(machineId, session, before);
+  /** a newest read answered or failed: the kept read is never laid out after it */
+  let settled = false;
+  /** the reads asked for at once while the chat's commands stay deferred (COMMANDS_FOLLOW_UPS at most) */
+  let commandsAsked = 0;
+  const fetchRead = (before?: string): Promise<HostChatRead> => fetchHostChat(machineId, session, before, undefined, { keep: options.keep === true });
   let holders = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -102,11 +126,21 @@ export function hostSource(machineId: string, session: string): HostChatSource {
     for (const listener of [...readListeners]) listener(read);
   };
   /** the ids of the host turns the read holds, in order (pending messages come after them) */
-  const turnIds = (read: HostChatRead): string[] => (read.message_ids ?? []).slice(0, Math.floor(read.turns.length / 2));
+  const turnIds = (read: HostChatRead): string[] => {
+    // a tail read's turns start at its offset in the window, as its ids do
+    const first = (read.offset ?? 0) / 2;
+    return (read.message_ids ?? []).slice(first, first + Math.floor(read.turns.length / 2));
+  };
+  /** the cursor for the turns before a read's: the window's own, or past a tail the page before its first turn */
+  const windowCursor = (read: HostChatRead): string | null => {
+    const first = turnIds(read)[0];
+    return (read.offset ?? 0) > 0 && first !== undefined ? `${PAGE_CURSOR}${first}` : read.cursor;
+  };
   /** where turn `id` is in the read's turns; null (a chat with no turn yet) is the start */
   const at = (read: HostChatRead, id: string | null): number => id === null ? 0 : turnIds(read).indexOf(id);
   const remember = (read: HostChatRead): void => {
-    if (read.cursor !== null) starts.set(read.cursor, turnIds(read)[0] ?? null);
+    const cursor = windowCursor(read);
+    if (cursor !== null) starts.set(cursor, turnIds(read)[0] ?? null);
   };
   const answer = (read: HostChatRead, from: number, to: number, cursor: string | null): ConversationResponse => ({
     source: "agent-host",
@@ -116,6 +150,50 @@ export function hostSource(machineId: string, session: string): HostChatSource {
     metadata: { model: read.model?.id ?? null, reasoning_effort: read.model?.effort ?? null },
   });
 
+  /**
+   * The page before host turn `id`, past a tail read's start (ZAC-340 part 2): the bridge's page of
+   * turns before it, under the cursor for the page before that (the window's own once it starts at
+   * the window's start). A kept read takes the page in, and is heard (the screen's read grows).
+   */
+  const olderPage = async (id: string): Promise<ConversationResponse> => {
+    let got: Awaited<ReturnType<typeof fetchHostChatPage>>;
+    try { got = await fetchHostChatPage(machineId, session, id); }
+    catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409) throw changed(`the chat no longer holds turn ${id}`);
+      throw cause;
+    }
+    const { page, read } = got;
+    if (read !== null && lastRead !== null && firstHeldTurn(lastRead) === id) heard(read);
+    const first = page.message_ids[0];
+    const cursor = page.offset > 0 && first !== undefined ? `${PAGE_CURSOR}${first}` : page.cursor;
+    if (cursor !== null) starts.set(cursor, first ?? null);
+    return { source: "agent-host", history_id: session, turns: page.turns, cursor, metadata: { model: lastRead?.model?.id ?? null, reasoning_effort: lastRead?.model?.effort ?? null } };
+  };
+
+  /** The newest page (or one `from` a cursor) out of a newest read. */
+  const newestAnswer = (read: HostChatRead, page: ConversationPageQuery): ConversationResponse => {
+    let from: { cursor: string | null; id: string | null };
+    if (page.from !== undefined) {
+      const start = starts.get(page.from);
+      if (start === undefined || at(read, start) < 0) throw changed(`no such cursor: ${page.from}`);
+      from = { cursor: page.from, id: start };
+    } else {
+      const first = turnIds(read)[0] ?? null;
+      const moved = newest === null || newest.id === null || at(read, newest.id) < 0
+        // anchored at the chat's beginning: the window must still start there, with no cursor
+        || (newest.cursor === null && (windowCursor(read) !== null || first !== newest.id));
+      if (moved || newest === null) {
+        remember(read);
+        newest = { cursor: windowCursor(read), id: first };
+      }
+      from = newest;
+    }
+    if (lastPage !== null && lastPage.from === page.from && lastPage.signature === read.signature && lastPage.answer.cursor === from.cursor) return lastPage.answer;
+    const shown = answer(read, at(read, from.id), -1, from.cursor);
+    lastPage = { from: page.from, signature: read.signature, answer: shown };
+    return shown;
+  };
+
   return {
     key: `host:${machineId}:${session}`,
     async read(page = {}) {
@@ -123,6 +201,7 @@ export function hostSource(machineId: string, session: string): HostChatSource {
       if (page.before !== undefined) {
         const start = starts.get(page.before);
         if (start === undefined) throw changed(`no such cursor: ${page.before}`);
+        if (page.before.startsWith(PAGE_CURSOR)) return olderPage(page.before.slice(PAGE_CURSOR.length));
         const read = await fetchRead(page.before);
         heard(read);
         const end = at(read, start);
@@ -130,28 +209,28 @@ export function hostSource(machineId: string, session: string): HostChatSource {
         remember(read);
         return answer(read, 0, end, read.cursor);
       }
-      const read = await fetchRead();
+      let read: HostChatRead;
+      try { read = await fetchRead(); } finally { settled = true; }
       heard(read);
-      let from: { cursor: string | null; id: string | null };
-      if (page.from !== undefined) {
-        const start = starts.get(page.from);
-        if (start === undefined || at(read, start) < 0) throw changed(`no such cursor: ${page.from}`);
-        from = { cursor: page.from, id: start };
-      } else {
-        const first = turnIds(read)[0] ?? null;
-        const moved = newest === null || newest.id === null || at(read, newest.id) < 0
-          // anchored at the chat's beginning: the window must still start there, with no cursor
-          || (newest.cursor === null && (read.cursor !== null || first !== newest.id));
-        if (moved || newest === null) {
-          remember(read);
-          newest = { cursor: read.cursor, id: first };
-        }
-        from = newest;
+      // a first open's tail came without the "/" list: read once more at once, which brings it
+      // (a read meant to bring them that fell back to a deferred tail asks once more: two at most)
+      if (read.commands_deferred !== true) commandsAsked = 0;
+      else if (commandsAsked < COMMANDS_FOLLOW_UPS) {
+        commandsAsked += 1;
+        queueMicrotask(() => { for (const listener of [...changeListeners]) listener(); });
       }
-      if (lastPage !== null && lastPage.from === page.from && lastPage.signature === read.signature && lastPage.answer.cursor === from.cursor) return lastPage.answer;
-      const shown = answer(read, at(read, from.id), -1, from.cursor);
-      lastPage = { from: page.from, signature: read.signature, answer: shown };
-      return shown;
+      return newestAnswer(read, page);
+    },
+    // the read this device kept, laid out as the newest page before the network answers; nothing
+    // once a read came (it is newer)
+    async stored() {
+      if (!options.keep || settled || lastRead !== null) return null;
+      const read = await storedHostChat(machineId, session).catch(() => null);
+      if (read === null || settled || lastRead !== null) return null;
+      // a kept question may have been answered since: only the network's read offers one. Its own
+      // signature, so the first network read always replaces it (keepShownRead), even unchanged
+      heard({ ...read, prompt: null, confirmations: 0, signature: storedSignature(read.signature) });
+      return newestAnswer(read, {});
     },
     image: (ref) => machinePath(machineId, `host-chats/image?${query(ref)}`),
     // the read route takes a subagent's chat URI as its `session` once this chat's read found it
@@ -174,6 +253,8 @@ export function hostSource(machineId: string, session: string): HostChatSource {
       } else if (holders === 0 && timer !== undefined) {
         clearInterval(timer);
         timer = undefined;
+        // the chat is left: what changed while it was busy goes to the device now
+        if (options.keep) flushHostChat(machineId, session);
       }
     },
     onChange(listener) {
