@@ -552,7 +552,11 @@ function contextOf(host: AgentHost, session?: string, skills?: HostCommand[], as
 export const SKILLS_TTL_MS = 5 * 60_000;
 /** How long a read waits for a session's first skill list before it goes without (the next read has it). */
 const SKILLS_WAIT_MS = 2_000;
-interface SkillsEntry { skills: HostCommand[]; at: number; asking: Promise<void> | null }
+/** How long a chat that answered no skills is skipped as a lender (another new chat: its runtime has not started). */
+const SKILLS_EMPTY_MS = 60_000;
+/** At most this many chats are asked for skills to lend on one read. */
+const SKILLS_LENDERS_ASKED = 4;
+interface SkillsEntry { skills: HostCommand[]; at: number; emptyAt: number; asking: Promise<void> | null }
 const skillSets = new WeakMap<AgentHost, Map<string, SkillsEntry>>();
 
 /**
@@ -569,28 +573,42 @@ const skillSets = new WeakMap<AgentHost, Map<string, SkillsEntry>>();
 async function sessionSkills(host: AgentHost, session: string, borrow = true): Promise<HostCommand[]> {
   let sessions = skillSets.get(host);
   if (!sessions) { sessions = new Map(); skillSets.set(host, sessions); }
-  const entry = sessions.get(session) ?? { skills: [], at: -Infinity, asking: null };
+  const entry = sessions.get(session) ?? { skills: [], at: -Infinity, emptyAt: -Infinity, asking: null };
   sessions.set(session, entry);
   if (Date.now() - entry.at < SKILLS_TTL_MS) return entry.skills;
   const first = entry.skills.length === 0;
   entry.asking ??= host.request("completions", { kind: CompletionItemKind.UserMessage, channel: ownerOf(host, session), text: "/", offset: 1 })
-    .then((result) => { entry.skills = skillsFrom(result.items ?? []); entry.at = entry.skills.length > 0 ? Date.now() : -Infinity; })
+    .then((result) => {
+      entry.skills = skillsFrom(result.items ?? []);
+      entry.at = entry.skills.length > 0 ? Date.now() : -Infinity;
+      entry.emptyAt = entry.skills.length > 0 ? -Infinity : Date.now();
+    })
     .catch(() => { /* the last list stands; the next read asks again */ })
     .finally(() => { entry.asking = null; });
   // the first list is waited for (briefly); a stale one is shown while the new one comes
   if (first) await Promise.race([entry.asking, Bun.sleep(SKILLS_WAIT_MS)]);
   if (entry.skills.length > 0 || !borrow) return entry.skills;
-  const lender = skillsLender(host, session);
-  return lender ? sessionSkills(host, lender, false) : [];
+  // The newest chats are often other new chats with no skills either (a CDE, 2026-12-10: the
+  // 4 newest in the folder answered 69 built-ins, 0 skills; the 5th, 159 skills). A chat that
+  // has some is lent from; one known empty is skipped for a minute.
+  const lenders = skillsLenders(host, session).filter((lender) => !(Date.now() - (sessions.get(lender)?.emptyAt ?? -Infinity) < SKILLS_EMPTY_MS));
+  const kept = lenders.find((lender) => (sessions.get(lender)?.skills.length ?? 0) > 0 && Date.now() - sessions.get(lender)!.at < SKILLS_TTL_MS);
+  if (kept) return sessions.get(kept)!.skills;
+  for (const lender of lenders.slice(0, SKILLS_LENDERS_ASKED)) {
+    const lent = await sessionSkills(host, lender, false);
+    if (lent.length > 0) return lent;
+  }
+  return [];
 }
 
-/** The Copilot session whose skills a new chat lists meanwhile: one in its folder first, else the newest. */
-function skillsLender(host: AgentHost, session: string): string | null {
+/** The Copilot sessions a new chat may list the skills of meanwhile: its folder's first, each newest first. */
+function skillsLenders(host: AgentHost, session: string): string[] {
   const rows = host.summaries().filter((row) => row.provider === PROVIDER && row.resource !== session);
   const folder = host.summaries().find((row) => row.resource === session)?.workingDirectories?.[0];
   const newest = (a: SessionSummary, b: SessionSummary) => String(b.modifiedAt ?? "").localeCompare(String(a.modifiedAt ?? ""));
   const same = folder === undefined ? [] : rows.filter((row) => row.workingDirectories?.[0] === folder).sort(newest);
-  return (same[0] ?? [...rows].sort(newest)[0])?.resource ?? null;
+  const others = rows.filter((row) => !same.includes(row)).sort(newest);
+  return [...same, ...others].map((row) => row.resource);
 }
 
 /**

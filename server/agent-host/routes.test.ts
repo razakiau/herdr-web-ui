@@ -1709,6 +1709,21 @@ describe("host chat send modes: steer, queue, stop and send", () => {
     expect(own).not.toContain("fictional-plugin:brainstorm");
   });
 
+  it("a new chat borrows from the newest chat that has skills, past other new chats that have none", async () => {
+    const skill = (name: string) => ({ insertText: `/${name} `, rangeStart: 0, rangeEnd: 1, attachment: { type: "simple", label: name, _meta: { command: name, isSkill: true } } });
+    const builtIn = { insertText: "/compact ", rangeStart: 0, rangeEnd: 1, attachment: { type: "simple", label: "compact", _meta: { command: "compact" } } };
+    // 1 is the new chat; 4 and 3 are newer new chats (no runtime yet); 2 is an older chat with skills
+    const completions: Record<string, unknown[]> = { [sessionUri(1)]: [builtIn], [sessionUri(2)]: [builtIn, skill("fictional-plugin:brainstorm")], [sessionUri(3)]: [builtIn], [sessionUri(4)]: [builtIn] };
+    const r = await rig({ sessions: [summary(1), summary(2), summary(3), summary(4)], completions });
+    const names = async () => ((await call(r, `/api/host-chats/chat?session=${encodeURIComponent(sessionUri(1))}`)).json.commands as Array<{ name: string }>).map((each) => each.name);
+    expect(await names()).toContain("fictional-plugin:brainstorm");
+    // the next read asks only the new chat itself again: the empty ones are skipped, the lender's list is kept
+    const asks = () => r.fake.requests.filter((each) => each.method === "completions").map((each) => (each.params as { channel: string }).channel);
+    const before = asks().length;
+    expect(await names()).toContain("fictional-plugin:brainstorm");
+    expect(asks().slice(before)).toEqual([sessionUri(1)]);
+  });
+
   it("files lists the chat's folder for @, and refuses a session it does not know", async () => {
     const folder = temp();
     mkdirSync(join(folder, "src"), { recursive: true });
