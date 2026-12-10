@@ -5,7 +5,7 @@ import type { ConversationPart, ConversationResponse, ConversationTurn } from ".
 import { ApiError } from "./api.ts";
 import { forgetKeptContexts, hostSource, keepContext, keepShownRead, paneSource, HOST_WATCH_MS } from "./chatSource.ts";
 import { ConversationRefresh } from "./conversationRefresh.ts";
-import { forgetWholeParts, keptWholePart, loadWholePart } from "./wholePart.ts";
+import { forgetWholeParts, keptWholePart, loadWholePart, WHOLE_PARTS_KEPT } from "./wholePart.ts";
 import { noteHostChatMessage, noteHostChatStreamOpen, setHostReadStore } from "./hostChats.ts";
 import type { MachineApi } from "./machineContext.tsx";
 import { chatAnswer, WindowMoved } from "../../server/agent-host/chat-delta.ts";
@@ -91,7 +91,7 @@ describe("hostSource", () => {
       return answer === null ? new Response("{}", { status: 404 }) : new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } });
     }) as typeof fetch;
     const source = hostSource("m", "s");
-    const cut: Extract<ConversationPart, { kind: "tool" }> = { kind: "tool", name: "create", tool_id: "create", summary: "", input: "{\"content\":\"FICTIONAL…\"}", output: "FICTIONAL…", output_cut: 9000, input_cut: 40_000, part_ref: "turn-1:3" };
+    const cut: Extract<ConversationPart, { kind: "tool" }> = { kind: "tool", name: "create", tool_id: "create", summary: "", input: "{\"content\":\"FICTIONAL…\"}", output: "FICTIONAL…", output_cut: 9000, input_cut: whole.input.length, part_ref: "turn-1:3" };
     expect(keptWholePart(source, cut)).toBeNull();
     // two rows asking at once share one read
     const [first, second] = await Promise.all([loadWholePart(source, cut), loadWholePart(source, cut)]);
@@ -121,6 +121,48 @@ describe("hostSource", () => {
     expect(await loadWholePart(source, thought)).toEqual({ kind: "thinking", text: "FICTIONAL whole thought" });
     // a pane's chat reads no parts
     expect(await loadWholePart({ key: "pane", part: undefined }, thought).catch(() => "no parts")).toBe("no parts");
+  });
+
+  it("a whole part that does not start as its preview did is another part: the preview is kept (ZAC-340 part 4)", async () => {
+    forgetWholeParts();
+    let answer: unknown = null;
+    globalThis.fetch = (async () => new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+    const source = hostSource("m", "s");
+    // a running turn's parts moved under the ref: same kind, same tool, other words
+    const thought: Extract<ConversationPart, { kind: "thinking" }> = { kind: "thinking", text: "FICTIONAL plan the build…", text_cut: 3000, part_ref: "turn-1:0" };
+    answer = { part: { kind: "thinking", text: "FICTIONAL weigh the other option at length" } };
+    expect(await loadWholePart(source, thought).catch(() => "kept the preview")).toBe("kept the preview");
+    const call: Extract<ConversationPart, { kind: "tool" }> = { kind: "tool", name: "bash", tool_id: "bash", summary: "", input: "{\"command\":\"make\"}", output: "FICTIONAL build ok…", output_cut: 5000, part_ref: "turn-1:1" };
+    answer = { part: { ...call, output_cut: undefined, part_ref: undefined, output: "FICTIONAL tests failed: 3" } };
+    expect(await loadWholePart(source, call).catch(() => "kept the preview")).toBe("kept the preview");
+    // same output, another call's input
+    answer = { part: { ...call, output_cut: undefined, part_ref: undefined, input: "{\"command\":\"make test\"}", output: "FICTIONAL build ok, and more" } };
+    expect(await loadWholePart(source, call).catch(() => "kept the preview")).toBe("kept the preview");
+    // a JSON input cut inside its strings: another input of the same keys but not the length the cut said
+    const created: Extract<ConversationPart, { kind: "tool" }> = { kind: "tool", name: "create", tool_id: "create", summary: "", input: "{\"path\":\"/tmp/a.ts\",\"content\":\"FICTIONAL…\"}", output: "", input_cut: 5000, part_ref: "turn-1:2" };
+    answer = { part: { ...created, input_cut: undefined, part_ref: undefined, input: "{\"path\":\"/tmp/b.ts\",\"content\":\"FICTIONAL other\"}" } };
+    expect(await loadWholePart(source, created).catch(() => "kept the preview")).toBe("kept the preview");
+    expect([keptWholePart(source, thought), keptWholePart(source, call), keptWholePart(source, created)]).toEqual([null, null, null]);
+    // the same parts, whole as their previews began
+    answer = { part: { kind: "thinking", text: "FICTIONAL plan the build, then run it" } };
+    expect((await loadWholePart(source, thought)).text).toBe("FICTIONAL plan the build, then run it");
+  });
+
+  it("keeps the most recently used whole parts: a part read again stays, the least recently used goes (ZAC-340 part 4)", async () => {
+    forgetWholeParts();
+    let asked = 0;
+    globalThis.fetch = (async () => { asked += 1; return new Response(JSON.stringify({ part: { kind: "thinking", text: "FICTIONAL whole" } }), { headers: { "content-type": "application/json" } }); }) as unknown as typeof fetch;
+    const source = hostSource("m", "s");
+    const thought = (i: number): Extract<ConversationPart, { kind: "thinking" }> => ({ kind: "thinking", text: "FICTIONAL…", text_cut: 3000, part_ref: `turn-1:${i}` });
+    for (let i = 0; i < WHOLE_PARTS_KEPT; i++) await loadWholePart(source, thought(i));
+    expect(asked).toBe(WHOLE_PARTS_KEPT);
+    // the oldest read is used again, then one more comes: the second oldest goes, not the first
+    expect(keptWholePart(source, thought(0))).not.toBeNull();
+    await loadWholePart(source, thought(WHOLE_PARTS_KEPT));
+    expect(keptWholePart(source, thought(0))).not.toBeNull();
+    expect(keptWholePart(source, thought(1))).toBeNull();
+    expect(keptWholePart(source, thought(2))).not.toBeNull();
+    expect(asked).toBe(WHOLE_PARTS_KEPT + 1);
   });
 
   it("an older page is only the turns the host put ahead of the ones shown, under the host's next cursor", async () => {

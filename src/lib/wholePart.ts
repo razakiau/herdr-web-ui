@@ -4,7 +4,7 @@
  * it comes, and when it cannot, the row shows the preview the read sent.
  */
 import { useCallback, useEffect, useState } from "react";
-import { isCut } from "../../shared/host-chat-parts.ts";
+import { CUT_MARK, isCut } from "../../shared/host-chat-parts.ts";
 import type { ConversationPart } from "../../shared/protocol.ts";
 import type { ChatSource } from "./chatSource.ts";
 
@@ -23,13 +23,41 @@ function keyOf(source: Source, part: ConversationPart): string | null {
   return `${source.key}\n${part.part_ref}\n${lengths}`;
 }
 
-/** The cut part with the whole one's fields; null when the answer is not that part (the chat moved under the ref). */
+/** What a cut field held of the whole one: its preview without the cut mark. */
+const previewOf = (text: string): string => text.endsWith(CUT_MARK) ? text.slice(0, -CUT_MARK.length) : text;
+
+const keysOf = (json: string): string | null => {
+  try {
+    const value: unknown = JSON.parse(json);
+    return typeof value === "object" && value !== null ? JSON.stringify(Object.keys(value)) : null;
+  } catch { return null; }
+};
+
+/**
+ * Whether a whole input is the one its cut stands for: it starts with the preview. A JSON input is
+ * cut inside its strings, not at its end: it is the one when it has the cut's keys and the length
+ * the cut said.
+ */
+function inputHolds(cut: string, length: number, whole: string): boolean {
+  if (whole.startsWith(previewOf(cut))) return true;
+  const keys = keysOf(cut);
+  return keys !== null && keys === keysOf(whole) && whole.length === length;
+}
+
+/**
+ * The cut part with the whole one's fields; null when the answer is not that part: another kind or
+ * tool, or fields that do not start as the preview did (a running turn's parts can move under a ref).
+ */
 function laidOver<T extends ConversationPart>(cut: T, whole: ConversationPart): T | null {
   if (cut.kind === "thinking" && whole.kind === "thinking") {
+    if (!whole.text.startsWith(previewOf(cut.text))) return null;
     const { text_cut: _cut, part_ref: _ref, ...rest } = cut;
     return { ...rest, text: whole.text } as T;
   }
   if (cut.kind === "tool" && whole.kind === "tool" && whole.name === cut.name && whole.tool_id === cut.tool_id) {
+    // an output not cut may still grow while its call runs: the whole one starts with it
+    if (!whole.output.startsWith(cut.output_cut === undefined ? cut.output : previewOf(cut.output))) return null;
+    if (cut.input_cut !== undefined ? !inputHolds(cut.input, cut.input_cut, whole.input) : whole.input !== cut.input) return null;
     const { output_cut: _output, input_cut: _input, part_ref: _ref, output_ref: _outputRef, output_size: _outputSize, ...rest } = cut;
     return {
       ...rest, input: whole.input, output: whole.output,
@@ -45,7 +73,11 @@ export function keptWholePart<T extends ConversationPart>(source: Source | null,
   if (!isCut(part)) return part;
   const key = source === null ? null : keyOf(source, part);
   const whole = key === null ? undefined : kept.get(key);
-  return whole === undefined ? null : laidOver(part, whole);
+  if (whole === undefined) return null;
+  // the most recently used goes last: the cache drops the least recently used first
+  kept.delete(key!);
+  kept.set(key!, whole);
+  return laidOver(part, whole);
 }
 
 /**

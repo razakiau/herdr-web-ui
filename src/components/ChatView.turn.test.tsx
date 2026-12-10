@@ -593,12 +593,13 @@ describe("an answered async question in a user turn (ask_user_async, ZAC-326)", 
 });
 
 describe("a host chat's cut part, opened (ZAC-340 part 4)", () => {
-  const cutCall = { kind: "tool" as const, name: "create", tool_id: "create", summary: "FICTIONAL creating", past: "FICTIONAL created x.ts", input: "{\"filePath\":\"/tmp/x.ts\",\"content\":\"FICTIONAL preview…\"}", output: "FICTIONAL output preview…", output_cut: 5000, input_cut: 41_000, part_ref: "turn-1:1" };
+  const WHOLE_INPUT = "{\"filePath\":\"/tmp/x.ts\",\"content\":\"FICTIONAL whole content\"}";
+  const cutCall = { kind: "tool" as const, name: "create", tool_id: "create", summary: "FICTIONAL creating", past: "FICTIONAL created x.ts", input: "{\"filePath\":\"/tmp/x.ts\",\"content\":\"FICTIONAL preview…\"}", output: "FICTIONAL output preview…", output_cut: 5000, input_cut: WHOLE_INPUT.length, part_ref: "turn-1:1" };
   const cutThought = { kind: "thinking" as const, text: "FICTIONAL first line\nFICTIONAL preview…", text_cut: 3000, part_ref: "turn-1:0" };
   const turn: ConversationTurn = { role: "assistant", ts: "2026-01-01T00:00:00.000Z", end_ts: "2026-01-01T00:00:07.000Z", parts: [cutThought, cutCall, { kind: "text", text: "FICTIONAL done" }] };
   const asked: string[] = [];
   const source = { key: "host:m:s", image: () => "", toolOutput: async () => "", read: async () => { throw new Error("unused"); },
-    part: async (ref: string) => { asked.push(ref); return ref === "turn-1:0" ? { kind: "thinking", text: "FICTIONAL first line\nFICTIONAL whole thought" } : { ...cutCall, output_cut: undefined, input_cut: undefined, part_ref: undefined, input: "{\"filePath\":\"/tmp/x.ts\",\"content\":\"FICTIONAL whole content\"}", output: "FICTIONAL whole output" }; } } as unknown as ChatSource;
+    part: async (ref: string) => { asked.push(ref); return ref === "turn-1:0" ? { kind: "thinking", text: "FICTIONAL first line\nFICTIONAL preview, then the FICTIONAL whole thought" } : { ...cutCall, output_cut: undefined, input_cut: undefined, part_ref: undefined, input: WHOLE_INPUT, output: "FICTIONAL output preview, then the FICTIONAL whole output" }; } } as unknown as ChatSource;
   const shown = (style: "vscode" | "classic", rows: Record<string, boolean>): string => {
     const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
     Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
