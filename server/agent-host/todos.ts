@@ -282,12 +282,19 @@ function fresh(known: { stamp: string; at: number; sdk: string | null }, stamp: 
 
 /** The session's todos in the order they were written; null when it has no store or no table. */
 export function readSessionTodos(session: string, home: string = defaultCopilotHome(), agentDirs: readonly string[] = defaultAgentSessionDirs()): StoredTodo[] | null {
+  if (!session.includes(":/")) return null;
   const uuid = session.slice(session.indexOf(":/") + 2);
-  if (!session.includes(":/") || !UUID.test(uuid)) return null;
-  // a CLI chat's own folder first; a VS Code chat's through the SDK session its store names
-  const own = join(home, "session-state", uuid, "session.db");
-  const sdk = mtime(own) === null ? sdkSessionOf(uuid, agentDirs) : null;
-  const path = sdk === null ? own : join(home, "session-state", sdk, "session.db");
+  const own = UUID.test(uuid) ? join(home, "session-state", uuid, "session.db") : null;
+  // a CLI chat's own folder first; a VS Code chat's through the SDK session its store names; a
+  // session's other chat (a create_session handoff, a peer, a fork) has no store of its own: through
+  // its parent's peerChats (ZAC-366, live 2026-12-10: the astrolabe handoff chat's 6 todos never showed)
+  let sdk: string | null = null;
+  if (own === null || mtime(own) === null) {
+    sdk = own === null ? null : sdkSessionOf(uuid, agentDirs);
+    if (sdk === null && session.startsWith("ahp-chat:")) sdk = peerChatSdkOf(session, agentDirs);
+  }
+  const path = sdk !== null ? join(home, "session-state", sdk, "session.db") : own;
+  if (path === null) return null;
   // the CLI writes through its WAL: the main file's mtime alone would miss a change
   const stamp = storeStamp(path);
   if (stamp === null) return null;
