@@ -13,46 +13,68 @@ const digest = (hash: Hash): string => hash.digest("base64url").slice(0, 22);
 /**
  * The prefix hash's state after one more turn, kept between reads (ZAC-340 part 3): a poll hashes
  * again only the turns that changed and the ones after them. An entry is found by the turn's own
- * serialization (never by its index or id, so a changed turn is never served from here), and
- * stands only after the very entry it was hashed after (`prev`): the same turn after other turns
- * is hashed anew.
+ * serialization, compared whole (never by its index, its id or a digest of it, so a changed turn
+ * is never served from here), and stands only after the very step it was hashed after (`prev`, by
+ * the step's number, so an evicted step is not held alive through the steps after it).
  */
-interface PrefixStep { prev: PrefixStep | null; state: Hash }
-const ROOT: PrefixStep = { prev: null, state: createHash("sha256").update("[") };
-/** At most this many characters of turns are kept as keys, the least recently used going first. */
-export const PREFIX_CACHE_CHARS = 16 * 1024 * 1024;
+interface PrefixStep { id: number; prev: number; state: Hash; used: number }
+const ROOT: PrefixStep = { id: 0, prev: -1, state: createHash("sha256").update("["), used: 0 };
+/**
+ * The cache holds at most this many characters of turn JSON as keys (2-4 MB, by whether a key is
+ * stored as 8-bit or 16-bit characters)…
+ */
+export const PREFIX_CACHE_CHARS = 2 * 1024 * 1024;
+/** …and at most this many entries (each a SHA-256 state, a few hundred bytes). */
+export const PREFIX_CACHE_ENTRIES = 4096;
 const prefixCache = new Map<string, PrefixStep>();
 let prefixCacheChars = 0;
 let prefixHashed = 0;
+let steps = 0;
+let pass = 0;
 
 /** How many characters of turns prefixHashes put through SHA-256 since the last call (tests and the measure). */
 export function takePrefixHashed(): number { const out = prefixHashed; prefixHashed = 0; return out; }
 /** Empties the cache (tests). */
 export function clearPrefixCache(): void { prefixCache.clear(); prefixCacheChars = 0; prefixHashed = 0; }
+/** What the cache holds now (tests and the measure). */
+export const prefixCacheSize = (): { entries: number; chars: number } => ({ entries: prefixCache.size, chars: prefixCacheChars });
+
+/** Makes room for `chars` more: evicts the least recently used entries, never one this pass used. */
+function room(chars: number): boolean {
+  if (chars > PREFIX_CACHE_CHARS) return false;
+  for (const [key, entry] of prefixCache) {
+    if (prefixCacheChars + chars <= PREFIX_CACHE_CHARS && prefixCache.size < PREFIX_CACHE_ENTRIES) return true;
+    // full of this pass's own steps (a window larger than the cache): keep them, cache no more, so
+    // the next poll finds the same leading turns again instead of each evicting the next one it needs
+    if (entry.used === pass) return false;
+    prefixCache.delete(key);
+    prefixCacheChars -= key.length;
+  }
+  return prefixCacheChars + chars <= PREFIX_CACHE_CHARS && prefixCache.size < PREFIX_CACHE_ENTRIES;
+}
 
 function nextStep(prev: PrefixStep, json: string, first: boolean): PrefixStep {
   const found = prefixCache.get(json);
-  if (found !== undefined && found.prev === prev) {
+  if (found !== undefined && found.prev === prev.id) {
     // most recently used goes last
     prefixCache.delete(json);
     prefixCache.set(json, found);
+    found.used = pass;
     return found;
   }
   const state = prev.state.copy();
   if (!first) state.update(",");
   state.update(json);
   prefixHashed += json.length;
-  const step: PrefixStep = { prev, state };
-  if (found !== undefined) prefixCache.delete(json);
-  else prefixCacheChars += json.length;
-  if (json.length <= PREFIX_CACHE_CHARS / 4) {
+  const step: PrefixStep = { id: ++steps, prev: prev.id, state, used: pass };
+  if (found !== undefined) {
+    prefixCache.delete(json);
+    prefixCacheChars -= json.length;
+  }
+  if (room(json.length)) {
     prefixCache.set(json, step);
-    for (const [key] of prefixCache) {
-      if (prefixCacheChars <= PREFIX_CACHE_CHARS) break;
-      prefixCache.delete(key);
-      prefixCacheChars -= key.length;
-    }
-  } else prefixCacheChars -= json.length;
+    prefixCacheChars += json.length;
+  }
   return step;
 }
 
@@ -65,6 +87,7 @@ export function prefixHashes(turns: readonly unknown[], at: readonly number[]): 
   const wanted = new Set(at.filter((n) => n >= 0 && n <= turns.length));
   const out = new Map<number, string>();
   const last = Math.max(-1, ...wanted);
+  pass += 1;
   let step = ROOT;
   for (let i = 0; i <= last; i++) {
     if (wanted.has(i)) out.set(i, digest(step.state.copy().update("]")));
@@ -90,23 +113,37 @@ export function settledParts(parts: readonly ConversationPart[]): number {
   return n;
 }
 
-const liveHash = (turns: readonly ConversationTurn[], n: number, turn: number, parts: number): string =>
-  digest(createHash("sha256").update(JSON.stringify([turns.slice(n, n + turn), turns[n + turn]!.parts.slice(0, parts)])));
+/**
+ * `live`'s digest for each part count asked, over the turns `[n, n + turn)` and the turn
+ * `n + turn`'s first parts: `JSON.stringify([turns.slice(n, n + turn), parts.slice(0, k)])`, from
+ * one pass (the client's `live` and the answer's own name the same turns while a turn runs on).
+ */
+export function liveHashes(turns: readonly ConversationTurn[], n: number, turn: number, counts: readonly number[]): Map<number, string> {
+  livePasses += 1;
+  const parts = turns[n + turn]!.parts;
+  const wanted = new Set(counts.filter((k) => k >= 0 && k <= parts.length));
+  const out = new Map<number, string>();
+  const last = Math.max(-1, ...wanted);
+  const hash = createHash("sha256").update(`[${JSON.stringify(turns.slice(n, n + turn))},[`);
+  for (let i = 0; i <= last; i++) {
+    if (wanted.has(i)) out.set(i, digest(hash.copy().update("]]")));
+    if (i === last) break;
+    if (i > 0) hash.update(",");
+    hash.update(JSON.stringify(parts[i]));
+  }
+  return out;
+}
 
-/** A busy read's `live` past its base's `n`: the newest turn's settled parts; none when there are none to skip. */
-function liveOf(read: HostChatRead, n: number): HostChatLive | undefined {
+let livePasses = 0;
+/** How many passes liveHashes made since the last call (tests). */
+export function takeLivePasses(): number { const out = livePasses; livePasses = 0; return out; }
+
+/** The shape of a busy read's `live` past its base's `n` (no digest yet): none when no part is settled. */
+function liveShape(read: HostChatRead, n: number): Omit<HostChatLive, "hash"> | undefined {
   if (!read.busy || n >= read.turns.length) return undefined;
   const turn = read.turns.length - 1 - n;
   const parts = settledParts(read.turns[n + turn]!.parts);
-  return parts > 0 ? { turn, parts, hash: liveHash(read.turns, n, turn, parts) } : undefined;
-}
-
-/** The turn `n + live.turn` from where `live` says the client holds it, when it hashes the same here. */
-function liveMatch(turns: readonly ConversationTurn[], n: number, live: HostChatLive | null): { at: number; parts: number } | null {
-  if (live === null) return null;
-  const at = n + live.turn;
-  if (at >= turns.length || turns[at]!.parts.length < live.parts) return null;
-  return liveHash(turns, n, live.turn, live.parts) === live.hash ? { at, parts: live.parts } : null;
+  return parts > 0 ? { turn, parts } : undefined;
 }
 
 export const commandsHash = (commands: HostChatRead["commands"] | undefined): string =>
@@ -116,11 +153,12 @@ const rangeHash = (turns: readonly unknown[], from: number, n: number): string =
   digest(createHash("sha256").update(JSON.stringify(turns.slice(from, n))));
 
 /** The window's turns `[from, n)` as a read's base; past the window's start it names its first host turn. */
-function baseOf(read: HostChatRead, from: number, hashes?: Map<number, string>): HostChatBase {
-  const n = Math.max(from, baseTurns(read.turns.length, read.busy));
+const baseEnd = (read: HostChatRead, from: number): number => Math.max(from, baseTurns(read.turns.length, read.busy));
+
+function baseOf(read: HostChatRead, from: number, hashes: Map<number, string> | undefined, live: HostChatLive | undefined): HostChatBase {
+  const n = baseEnd(read, from);
   const hash = from === 0 ? hashes?.get(n) ?? prefixHashes(read.turns, [n]).get(n)! : rangeHash(read.turns, from, n);
   const anchor = from > 0 ? read.message_ids[from / 2] : undefined;
-  const live = liveOf(read, n);
   return { ...(from > 0 && anchor !== undefined ? { from, n, hash, anchor } : { n, hash }), ...(live !== undefined ? { live } : {}) };
 }
 
@@ -167,24 +205,37 @@ export function deltaRead(read: HostChatRead, query: URLSearchParams): HostChatR
     if (at >= 0 && n <= total && rangeHash(full.turns, from, n) === known.hash) match = { from, n, ranged: true };
   }
   const commands_hash = commandsHash(full.commands);
+  const tail = match === null && query.get(TAIL_PARAM) === "1";
+  const from = match !== null ? match.from : tail ? tailStart(full.turns) : 0;
+  // `live` for a client that sends one back: a client before bundle 1109 sends none, and a newer
+  // one always does (LIVE_PARAM "1" while it holds none), so nobody else pays for its digest
+  const n = baseEnd(full, from);
+  const shape = query.has(LIVE_PARAM) ? liveShape(full, n) : undefined;
+  const sent = match === null ? null : parseLive(query.get(LIVE_PARAM));
+  const asked = sent !== null && match !== null && match.n + sent.turn < total && full.turns[match.n + sent.turn]!.parts.length >= sent.parts ? sent : null;
+  // one pass for both digests when they name the same turns (a turn running on), else one each
+  const same = asked !== null && shape !== undefined && match!.n === n && asked.turn === shape.turn;
+  const digests = same ? liveHashes(full.turns, n, shape.turn, [asked.parts, shape.parts]) : null;
+  const live = asked !== null && (digests ?? liveHashes(full.turns, match!.n, asked.turn, [asked.parts])).get(asked.parts) === asked.hash
+    ? { at: match!.n + asked.turn, parts: asked.parts } : null;
+  const own = shape === undefined ? undefined : { ...shape, hash: (digests ?? liveHashes(full.turns, n, shape.turn, [shape.parts])).get(shape.parts)! };
+  const base = baseOf(full, from, hashes, own);
   let out: HostChatRead;
   if (match !== null) {
-    const live = liveMatch(full.turns, match.n, parseLive(query.get(LIVE_PARAM)));
-    if (live === null) out = { ...full, turns: full.turns.slice(match.n), base: baseOf(full, match.from, hashes), commands_hash, delta: { from: match.n } };
+    if (live === null) out = { ...full, turns: full.turns.slice(match.n), base, commands_hash, delta: { from: match.n } };
     else {
       const open = full.turns[live.at]!;
       out = {
         ...full, turns: [{ ...open, parts: open.parts.slice(live.parts) }, ...full.turns.slice(live.at + 1)],
-        base: baseOf(full, match.from, hashes), commands_hash, delta: { from: match.n, at: live.at, parts: live.parts },
+        base, commands_hash, delta: { from: match.n, at: live.at, parts: live.parts },
       };
     }
     if (match.ranged) out.anchor_at = match.from;
-  } else if (query.get(TAIL_PARAM) === "1") {
-    const start = tailStart(full.turns);
-    out = { ...full, turns: full.turns.slice(start), base: baseOf(full, start, hashes), commands_hash };
-    if (start > 0) out.offset = start;
+  } else if (tail) {
+    out = { ...full, turns: full.turns.slice(from), base, commands_hash };
+    if (from > 0) out.offset = from;
   } else {
-    out = { ...full, base: baseOf(full, 0, hashes), commands_hash };
+    out = { ...full, base, commands_hash };
   }
   if (query.get(COMMANDS_PARAM) === commands_hash) {
     delete (out as Partial<HostChatRead>).commands;

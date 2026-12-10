@@ -17,7 +17,7 @@ import type { HandoffJob, HandoffState, HostAgent, HostAnswer, HostAsyncAnswer, 
 import { ApiError, assertAttachable, base64FromBytes, getJson, getJsonSized } from "./api.ts";
 import { currentLocale, type Translate } from "./i18n.ts";
 import { daysBack } from "./hostChatGroups.ts";
-import { applyDelta, COMMANDS_PARAM, knownQuery, PAGE_PARAM, prependPage, TAIL_PARAM, type HostChatPage } from "../../shared/host-chat-delta.ts";
+import { applyDelta, COMMANDS_PARAM, knownQuery, LIVE_ASK, LIVE_PARAM, PAGE_PARAM, prependPage, TAIL_PARAM, type HostChatPage } from "../../shared/host-chat-delta.ts";
 import { indexedDbReadStore, parseStoredRead, STORED_READ_MAX_BYTES, type HostReadStore } from "./hostChatStore.ts";
 
 export async function fetchHostChats(machineId: string): Promise<HostChatRow[]> {
@@ -113,6 +113,8 @@ export async function fetchHostChat(machineId: string, session: string, before?:
     // nothing that joins: only the chat's last turns, the older ones paged in as the user scrolls (fetchHostChatPage)
     const sent: Record<string, string> = { [TAIL_PARAM]: "1" };
     if (prev?.read.base) Object.assign(sent, knownQuery(prev.read.base));
+    // a busy chat's polls then move only its running turn's new parts: ask for a `live` to send back
+    sent[LIVE_PARAM] ??= LIVE_ASK;
     // commands held: their digest; none held (a first open's tail deferred them): the answer brings them
     if (prev?.read.commands_hash && !prev.read.commands_deferred) sent[COMMANDS_PARAM] = prev.read.commands_hash;
     const { body: answer, size: answered } = await ask(sent);
@@ -129,7 +131,7 @@ export async function fetchHostChat(machineId: string, session: string, before?:
       : answered;
     if (full === null) {
       forgetKept(key);
-      const again = await ask({ [TAIL_PARAM]: "1" });
+      const again = await ask({ [TAIL_PARAM]: "1", [LIVE_PARAM]: LIVE_ASK });
       full = applyDelta(null, again.body) ?? again.body;
       // read again with nothing known, the tail defers the "/" list: the one held stands in (still
       // deferred, so the next read asks for it), else the screen's list would go empty meanwhile

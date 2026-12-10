@@ -29,8 +29,12 @@ export interface HostChatLive { turn: number; parts: number; hash: string }
 export const KNOWN_PARAM = "known";
 export const COMMANDS_PARAM = "commands";
 export const ANCHOR_PARAM = "anchor";
-/** `<turn>.<parts>.<hash>`: a base's `live` (HostChatLive), sent back with `known`. */
+/**
+ * `<turn>.<parts>.<hash>`: a base's `live` (HostChatLive), sent back with `known`; LIVE_ASK while
+ * the client holds none. A read without it (a client before bundle 1109) gets no `live` made.
+ */
 export const LIVE_PARAM = "live";
+export const LIVE_ASK = "1";
 /** A device with nothing kept asks for the chat's last turns only (`tail=1`): older ones are paged in. */
 export const TAIL_PARAM = "tail";
 /** The turns before the host turn of this id, a page at a time (`page_before=<id>`): a HostChatPage. */

@@ -1029,7 +1029,7 @@ describe("a chat read moves only what changed (ZAC-340)", () => {
       sizes.push(json.length);
       return new Response(json, { status: 200, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
-    const whole = (read: HostChatRead) => { const { commands_deferred: _d, ...rest } = chatAnswer(read, new URLSearchParams()) as HostChatRead; return rest; };
+    const whole = (read: HostChatRead, query: Record<string, string> = { live: "1" }) => { const { commands_deferred: _d, ...rest } = chatAnswer(read, new URLSearchParams(query)) as HostChatRead; return rest; };
     await fetchHostChat("desk", "s1", undefined, undefined, KEEP);
     for (let done = 4; done < 9; done++) {
       chat = working(done);
@@ -1048,7 +1048,7 @@ describe("a chat read moves only what changed (ZAC-340)", () => {
       return new Response(JSON.stringify(answers.at(-1)), { status: 200, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
     chat = working(9);
-    expect(await fetchHostChat("desk", "s1", undefined, undefined, KEEP)).toEqual(whole(chat));
+    expect(await fetchHostChat("desk", "s1", undefined, undefined, KEEP)).toEqual(whole(chat, {}));
     expect(answers.at(-1)!.delta).toEqual({ from: 4 });
   });
 });
