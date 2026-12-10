@@ -636,3 +636,37 @@ describe("a host chat's cut part, opened (ZAC-340 part 4)", () => {
     }
   });
 });
+
+describe("a host chat's cut command, opened (bundle 1111)", () => {
+  const WHOLE = `cat > /tmp/fictional/run.sh <<'EOF'\n${"echo FICTIONAL step\n".repeat(80)}EOF\nbash /tmp/fictional/run.sh FICTIONAL-last-line`;
+  const cut = { kind: "tool" as const, name: "Run in terminal", tool_id: "bash", summary: "FICTIONAL run", input: "{\"command\":\"cat > /tmp/fictional/run.sh <<'EOF'…\"}", output: "FICTIONAL ok",
+    command: `${WHOLE.slice(0, 256)}…`, command_cut: WHOLE.length, input_cut: JSON.stringify({ command: WHOLE }).length, exit_code: 0, part_ref: "turn-2:0" };
+  const turn: ConversationTurn = { role: "assistant", ts: "2026-01-01T00:00:00.000Z", end_ts: "2026-01-01T00:00:07.000Z", parts: [cut, { kind: "text", text: "FICTIONAL done" }] };
+  const source = { key: "host:m:cmd", image: () => "", toolOutput: async () => "", read: async () => { throw new Error("unused"); },
+    part: async () => ({ ...cut, command_cut: undefined, input_cut: undefined, part_ref: undefined, command: WHOLE, input: JSON.stringify({ command: WHOLE }) }) } as unknown as ChatSource;
+  const shown = (rows: Record<string, boolean>): string => {
+    const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
+    Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
+    const memory = { toggles: new Map<string, boolean | null>([["work", true], ...Object.entries(rows)]), outputs: new Map<string, string>() };
+    try {
+      return renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(ChatSourceContext.Provider, { value: source, children: createElement(ChatRowMemoryContext.Provider, { value: memory, children: createElement(Turn, { paneId: "", turn, live: false, waiting: false, showThinking: true, style: "vscode" }) }) }) }));
+    } finally {
+      if (saved) Object.defineProperty(navigator, "languages", saved);
+      else Reflect.deleteProperty(navigator, "languages");
+    }
+  };
+  const text = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&#x27;/g, "'").replace(/&gt;/g, ">").replace(/&lt;/g, "<");
+
+  it("folded, the row reads Ran and the command's first characters, and the block still counts it; opened, the whole command once read", async () => {
+    forgetWholeParts();
+    const folded = text(shown({}));
+    expect(folded).toContain("Ran 1 command");
+    expect(folded).toContain("Ran cat > /tmp/fictional/run.sh <<'EOF'");
+    expect(folded).not.toContain("FICTIONAL-last-line");
+    expect(text(shown({ "tool:0": true }))).toContain("Loading the rest…");
+    await loadWholePart(source, cut);
+    const open = text(shown({ "tool:0": true }));
+    expect(open).toContain("FICTIONAL-last-line");
+    expect(open).not.toContain("Loading the rest");
+  });
+});

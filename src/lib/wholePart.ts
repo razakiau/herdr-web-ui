@@ -19,7 +19,7 @@ type Cuttable = Extract<ConversationPart, { kind: "tool" | "thinking" }>;
 /** The chat, the part and how long its fields were: a part still running that grew is read again. */
 function keyOf(source: Source, part: ConversationPart): string | null {
   if (!isCut(part)) return null;
-  const lengths = part.kind === "tool" ? `${part.output_cut ?? ""}/${part.input_cut ?? ""}` : `${part.text_cut}`;
+  const lengths = part.kind === "tool" ? `${part.output_cut ?? ""}/${part.input_cut ?? ""}/${part.command_cut ?? ""}` : `${part.text_cut}`;
   return `${source.key}\n${part.part_ref}\n${lengths}`;
 }
 
@@ -58,9 +58,11 @@ function laidOver<T extends ConversationPart>(cut: T, whole: ConversationPart): 
     // an output not cut may still grow while its call runs: the whole one starts with it
     if (!whole.output.startsWith(cut.output_cut === undefined ? cut.output : previewOf(cut.output))) return null;
     if (cut.input_cut !== undefined ? !inputHolds(cut.input, cut.input_cut, whole.input) : whole.input !== cut.input) return null;
-    const { output_cut: _output, input_cut: _input, part_ref: _ref, output_ref: _outputRef, output_size: _outputSize, ...rest } = cut;
+    if (cut.command_cut !== undefined ? !(whole.command ?? "").startsWith(previewOf(cut.command ?? "")) : whole.command !== cut.command) return null;
+    const { output_cut: _output, input_cut: _input, command_cut: _command, part_ref: _ref, output_ref: _outputRef, output_size: _outputSize, command: _cutCommand, ...rest } = cut;
     return {
       ...rest, input: whole.input, output: whole.output,
+      ...(whole.command !== undefined ? { command: whole.command } : {}),
       ...(whole.output_ref !== undefined ? { output_ref: whole.output_ref } : {}),
       ...(whole.output_size !== undefined ? { output_size: whole.output_size } : {}),
     } as T;

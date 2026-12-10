@@ -402,6 +402,8 @@ export type ConversationPart =
      * and of `input` as the read had them, and the ref GET host-chats/chat/part reads them whole by
      */
     output_cut?: number; input_cut?: number; part_ref?: string;
+    /** a host chat's terminal call whose `command` was cut to a preview: its whole length (bundle 1111) */
+    command_cut?: number;
     /** images the call returned (pi reads a picture into the result); same fetch as a user image (a host chat's: GET /api/host-chats/image) */
     images?: { media_type: string; ref: string }[];
     /** the agent's own id for the call (Claude `tool_use.id`, Codex `call_id`); absent from other agents and older servers */

@@ -2039,6 +2039,23 @@ describe("a long turn's hidden bulk goes as a preview, read whole by its part_re
     expect((await call(r, path({ session: sessionUri(9), ref: "t1:0" }))).status).toBe(404);
   });
 
+  it("a terminal call's long command (a heredoc) goes as a preview too, and chat/part answers it whole (bundle 1111)", async () => {
+    const HEREDOC = `cat > /tmp/fictional/run.sh <<'EOF'\n${"echo FICTIONAL step of the script\n".repeat(120)}EOF\nbash /tmp/fictional/run.sh`;
+    const ran = { kind: "toolCall", toolCall: {
+      toolCallId: "h1", toolName: "bash", displayName: "Run in terminal", status: "completed", invocationMessage: "FICTIONAL run", confirmed: "not-needed",
+      toolInput: JSON.stringify({ command: HEREDOC, description: "FICTIONAL run the script" }), success: true, pastTenseMessage: "FICTIONAL ran",
+      content: [{ type: "terminal", resource: "ahp-terminal://fictional/1", title: "Run Shell Command", result: { exitCode: 0, preview: "FICTIONAL ok" } }],
+    } };
+    const heredoc = { ...turn("t1", "FICTIONAL run it"), responseParts: [ran] } as unknown as Turn;
+    const r = await rig({ chats: { [chatUri(1)]: chatState(1, { turns: [heredoc] }), [chatUri(2)]: chatState(2) } });
+    const part = ((await call(r, chatPath)).json as HostChatRead).turns[1]!.parts[0]!;
+    expect(part).toMatchObject({ kind: "tool", command: `${HEREDOC.slice(0, PREVIEW_CHARS)}${CUT_MARK}`, command_cut: HEREDOC.length, part_ref: "t1:0" });
+    // the folded row reads the command's first line: the preview holds it
+    expect((part as { command: string }).command.split("\n")[0]).toBe("cat > /tmp/fictional/run.sh <<'EOF'");
+    expect(JSON.stringify(part)).not.toContain(HEREDOC.slice(0, 600));
+    expect((await call(r, path({ ref: "t1:0" }))).json.part).toMatchObject({ command: HEREDOC, exit_code: 0 });
+  });
+
   it("the PC proxy passes chat/part", () => {
     expect(MACHINE_PROXY_PATH.test("host-chats/chat/part")).toBe(true);
   });

@@ -148,6 +148,20 @@ describe("hostSource", () => {
     expect((await loadWholePart(source, thought)).text).toBe("FICTIONAL plan the build, then run it");
   });
 
+  it("a cut command is read whole, and one that does not start as its preview keeps the preview (bundle 1111)", async () => {
+    forgetWholeParts();
+    let answer: unknown = null;
+    globalThis.fetch = (async () => new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+    const source = hostSource("m", "s");
+    const call: Extract<ConversationPart, { kind: "tool" }> = { kind: "tool", name: "bash", tool_id: "bash", summary: "", input: "{}", output: "FICTIONAL ok", command: "cat <<'EOF'\nFICTIONAL…", command_cut: 15_000, part_ref: "turn-1:5" };
+    expect(keptWholePart(source, call)).toBeNull();
+    answer = { part: { kind: "tool", name: "bash", tool_id: "bash", summary: "", input: "{}", output: "FICTIONAL ok", command: "cat <<'EOF'\nFICTIONAL other\nEOF" } };
+    expect((await loadWholePart(source, call)).command).toBe("cat <<'EOF'\nFICTIONAL other\nEOF");
+    expect(await loadWholePart(source, { ...call, part_ref: "turn-1:6" }).then(() => "laid over", () => "kept")).toBe("laid over");
+    answer = { part: { kind: "tool", name: "bash", tool_id: "bash", summary: "", input: "{}", output: "FICTIONAL ok", command: "make test" } };
+    expect(await loadWholePart(source, { ...call, part_ref: "turn-1:7" }).catch(() => "kept the preview")).toBe("kept the preview");
+  });
+
   it("keeps the most recently used whole parts: a part read again stays, the least recently used goes (ZAC-340 part 4)", async () => {
     forgetWholeParts();
     let asked = 0;

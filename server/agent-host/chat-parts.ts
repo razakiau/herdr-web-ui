@@ -37,7 +37,7 @@ function cutInput(part: Tool): string | null {
   return cut.length < input.length ? cut : null;
 }
 
-/** One part as a read sends it: a call's long output and input, or long reasoning, as a preview with its whole length and ref. */
+/** One part as a read sends it: a call's long output, input and command, or long reasoning, as a preview with its whole length and ref. */
 export function cutPart(part: ConversationPart, ref: string): ConversationPart {
   if (part.kind === "thinking") {
     if (part.text.length <= CUT_OVER) return part;
@@ -46,13 +46,17 @@ export function cutPart(part: ConversationPart, ref: string): ConversationPart {
   if (part.kind !== "tool" || readUpFront(part)) return part;
   const output = part.output.length > CUT_OVER ? preview(part.output) : null;
   const input = cutInput(part);
-  if (output === null && input === null) return part;
+  // the folded row shows the command on one line (rowCommand): its first characters are what it reads
+  const command = part.command !== undefined && part.command.length > CUT_OVER ? preview(part.command) : null;
+  if (output === null && input === null && command === null) return part;
   return {
     ...part,
     ...(input !== null ? { input } : {}),
     ...(output !== null ? { output } : {}),
+    ...(command !== null ? { command } : {}),
     ...(input !== null ? { input_cut: part.input.length } : {}),
     ...(output !== null ? { output_cut: part.output.length } : {}),
+    ...(command !== null ? { command_cut: part.command!.length } : {}),
     part_ref: ref,
   };
 }

@@ -3,8 +3,9 @@
  * `output` and `input`, and a reasoning part's `text`, over CUT_OVER characters. The chat shows a
  * tool call as one line and reasoning as its first line until a row is opened, so the rest would
  * only cross the line to sit unseen: one turn of 104 calls and 69 reasoning parts was 518 KB, sent
- * on every open of the chat. A cut field says how long it was (`output_cut`, `input_cut`,
- * `text_cut`), and the cut part names itself (`part_ref`) for GET host-chats/chat/part, which
+ * on every open of the chat. A terminal call's `command` is cut too (bundle 1111): a heredoc ran to
+ * 15 KB, and the folded row shows one line of it. A cut field says how long it was (`output_cut`,
+ * `input_cut`, `command_cut`, `text_cut`), and the cut part names itself (`part_ref`) for GET host-chats/chat/part, which
  * answers it whole when a row is opened.
  *
  * The bridge cuts its own read before anything hashes it (server/agent-host/chat-parts.ts), so a
@@ -52,7 +53,7 @@ export function readUpFront(part: Pick<Tool, "name" | "tool_id">): boolean {
 
 /** Whether a part came cut, and needs GET host-chats/chat/part to show whole. */
 export function isCut(part: ConversationPart): part is (Tool | Extract<ConversationPart, { kind: "thinking" }>) & { part_ref: string } {
-  if (part.kind === "tool") return part.part_ref !== undefined && (part.output_cut !== undefined || part.input_cut !== undefined);
+  if (part.kind === "tool") return part.part_ref !== undefined && (part.output_cut !== undefined || part.input_cut !== undefined || part.command_cut !== undefined);
   if (part.kind === "thinking") return part.part_ref !== undefined && part.text_cut !== undefined;
   return false;
 }

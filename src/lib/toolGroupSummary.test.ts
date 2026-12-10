@@ -173,7 +173,7 @@ describe("a host chat's cut calls (ZAC-340 part 4)", () => {
     const long = "FICTIONAL long text ".repeat(200);
     const out = "FICTIONAL output line\n".repeat(200);
     const calls = [
-      tool("bash", { command: "make test", description: long }, { output: out }),
+      tool("bash", { command: "make test", description: long }, { output: out, command: `make test && ${long}` }),
       tool("view", { path: "/tmp/fictional/a.ts", view_range: [1, 400] }, { output: out }),
       tool("create", { path: "/tmp/fictional/b.ts", file_text: long }, { edits: [{ path: "/tmp/fictional/b.ts", added: 200, removed: 0 }] }),
       tool("grep", { pattern: "FICTIONAL", path: "/tmp/fictional", glob: long }, { output: out }),
