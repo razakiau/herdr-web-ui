@@ -5,27 +5,108 @@
  */
 import { createHash, type Hash } from "node:crypto";
 import type { HostChatRead } from "../../shared/host-chats.ts";
-import { ANCHOR_PARAM, baseTurns, COMMANDS_PARAM, KNOWN_PARAM, PAGE_MAX_CHARS, PAGE_PARAM, parseKnown, tailStart, TAIL_PARAM, type HostChatBase, type HostChatPage } from "../../shared/host-chat-delta.ts";
+import type { ConversationPart, ConversationTurn } from "../../shared/protocol.ts";
+import { ANCHOR_PARAM, baseTurns, COMMANDS_PARAM, KNOWN_PARAM, LIVE_PARAM, PAGE_MAX_CHARS, PAGE_PARAM, parseKnown, parseLive, tailStart, TAIL_PARAM, type HostChatBase, type HostChatLive, type HostChatPage } from "../../shared/host-chat-delta.ts";
 
 const digest = (hash: Hash): string => hash.digest("base64url").slice(0, 22);
 
 /**
+ * The prefix hash's state after one more turn, kept between reads (ZAC-340 part 3): a poll hashes
+ * again only the turns that changed and the ones after them. An entry is found by the turn's own
+ * serialization (never by its index or id, so a changed turn is never served from here), and
+ * stands only after the very entry it was hashed after (`prev`): the same turn after other turns
+ * is hashed anew.
+ */
+interface PrefixStep { prev: PrefixStep | null; state: Hash }
+const ROOT: PrefixStep = { prev: null, state: createHash("sha256").update("[") };
+/** At most this many characters of turns are kept as keys, the least recently used going first. */
+export const PREFIX_CACHE_CHARS = 16 * 1024 * 1024;
+const prefixCache = new Map<string, PrefixStep>();
+let prefixCacheChars = 0;
+let prefixHashed = 0;
+
+/** How many characters of turns prefixHashes put through SHA-256 since the last call (tests and the measure). */
+export function takePrefixHashed(): number { const out = prefixHashed; prefixHashed = 0; return out; }
+/** Empties the cache (tests). */
+export function clearPrefixCache(): void { prefixCache.clear(); prefixCacheChars = 0; prefixHashed = 0; }
+
+function nextStep(prev: PrefixStep, json: string, first: boolean): PrefixStep {
+  const found = prefixCache.get(json);
+  if (found !== undefined && found.prev === prev) {
+    // most recently used goes last
+    prefixCache.delete(json);
+    prefixCache.set(json, found);
+    return found;
+  }
+  const state = prev.state.copy();
+  if (!first) state.update(",");
+  state.update(json);
+  prefixHashed += json.length;
+  const step: PrefixStep = { prev, state };
+  if (found !== undefined) prefixCache.delete(json);
+  else prefixCacheChars += json.length;
+  if (json.length <= PREFIX_CACHE_CHARS / 4) {
+    prefixCache.set(json, step);
+    for (const [key] of prefixCache) {
+      if (prefixCacheChars <= PREFIX_CACHE_CHARS) break;
+      prefixCache.delete(key);
+      prefixCacheChars -= key.length;
+    }
+  } else prefixCacheChars -= json.length;
+  return step;
+}
+
+/**
  * The digest of `JSON.stringify(turns.slice(0, n))` for each `n` asked, from one pass over the
- * turns: each turn is stringified once, and the hash is copied at each `n` and closed there.
+ * turns: each turn is stringified once, and the hash state after each turn is kept (PrefixStep),
+ * so a turn already hashed after the same turns is not hashed again.
  */
 export function prefixHashes(turns: readonly unknown[], at: readonly number[]): Map<number, string> {
   const wanted = new Set(at.filter((n) => n >= 0 && n <= turns.length));
   const out = new Map<number, string>();
   const last = Math.max(-1, ...wanted);
-  const hash = createHash("sha256");
-  hash.update("[");
+  let step = ROOT;
   for (let i = 0; i <= last; i++) {
-    if (wanted.has(i)) out.set(i, digest(hash.copy().update("]")));
+    if (wanted.has(i)) out.set(i, digest(step.state.copy().update("]")));
     if (i === turns.length) break;
-    if (i > 0) hash.update(",");
-    hash.update(JSON.stringify(turns[i]));
+    step = nextStep(step, JSON.stringify(turns[i]), i === 0);
   }
   return out;
+}
+
+/**
+ * How many of a running turn's first parts are settled: up to its first tool call or subagent
+ * still running (or waiting on a yes or no), and never its last part, which may still be
+ * streaming. Only a guess at what will not change: `live`'s digest checks it.
+ */
+export function settledParts(parts: readonly ConversationPart[]): number {
+  let n = 0;
+  while (n < parts.length - 1) {
+    const part = parts[n]!;
+    if (part.kind === "tool" && (part.state === "pending" || part.state === "running" || part.state === "awaiting")) break;
+    if (part.kind === "subagent" && part.status === "running") break;
+    n++;
+  }
+  return n;
+}
+
+const liveHash = (turns: readonly ConversationTurn[], n: number, turn: number, parts: number): string =>
+  digest(createHash("sha256").update(JSON.stringify([turns.slice(n, n + turn), turns[n + turn]!.parts.slice(0, parts)])));
+
+/** A busy read's `live` past its base's `n`: the newest turn's settled parts; none when there are none to skip. */
+function liveOf(read: HostChatRead, n: number): HostChatLive | undefined {
+  if (!read.busy || n >= read.turns.length) return undefined;
+  const turn = read.turns.length - 1 - n;
+  const parts = settledParts(read.turns[n + turn]!.parts);
+  return parts > 0 ? { turn, parts, hash: liveHash(read.turns, n, turn, parts) } : undefined;
+}
+
+/** The turn `n + live.turn` from where `live` says the client holds it, when it hashes the same here. */
+function liveMatch(turns: readonly ConversationTurn[], n: number, live: HostChatLive | null): { at: number; parts: number } | null {
+  if (live === null) return null;
+  const at = n + live.turn;
+  if (at >= turns.length || turns[at]!.parts.length < live.parts) return null;
+  return liveHash(turns, n, live.turn, live.parts) === live.hash ? { at, parts: live.parts } : null;
 }
 
 export const commandsHash = (commands: HostChatRead["commands"] | undefined): string =>
@@ -39,7 +120,8 @@ function baseOf(read: HostChatRead, from: number, hashes?: Map<number, string>):
   const n = Math.max(from, baseTurns(read.turns.length, read.busy));
   const hash = from === 0 ? hashes?.get(n) ?? prefixHashes(read.turns, [n]).get(n)! : rangeHash(read.turns, from, n);
   const anchor = from > 0 ? read.message_ids[from / 2] : undefined;
-  return from > 0 && anchor !== undefined ? { from, n, hash, anchor } : { n, hash };
+  const live = liveOf(read, n);
+  return { ...(from > 0 && anchor !== undefined ? { from, n, hash, anchor } : { n, hash }), ...(live !== undefined ? { live } : {}) };
 }
 
 /** Thrown for a page whose first held turn the window no longer has: 409 history_changed. */
@@ -61,7 +143,9 @@ export function pageBefore(read: HostChatRead, id: string): HostChatPage {
  * A newest read as it goes out (ZAC-340): with its `base` and `commands_hash`, and, when the
  * client's `known` range hashes as this read's own turns there do, only the turns after it
  * (`delta`, with `anchor_at` for a range past the window's start, found again by its anchor's id);
- * commands the client's `commands` digest names are left out (`commands_same`). Without a match,
+ * commands the client's `commands` digest names are left out (`commands_same`). A `live` that also
+ * hashes the same moves less still: the running turn from its first part the client lacks
+ * (`delta.at`, `delta.parts`). Without a match,
  * `tail` asks for the last turns only (`offset`); else the whole read. A `known` that does not
  * match, or is no `known`, is never an error. A page is chatAnswer's.
  */
@@ -85,7 +169,15 @@ export function deltaRead(read: HostChatRead, query: URLSearchParams): HostChatR
   const commands_hash = commandsHash(full.commands);
   let out: HostChatRead;
   if (match !== null) {
-    out = { ...full, turns: full.turns.slice(match.n), base: baseOf(full, match.from, hashes), commands_hash, delta: { from: match.n } };
+    const live = liveMatch(full.turns, match.n, parseLive(query.get(LIVE_PARAM)));
+    if (live === null) out = { ...full, turns: full.turns.slice(match.n), base: baseOf(full, match.from, hashes), commands_hash, delta: { from: match.n } };
+    else {
+      const open = full.turns[live.at]!;
+      out = {
+        ...full, turns: [{ ...open, parts: open.parts.slice(live.parts) }, ...full.turns.slice(live.at + 1)],
+        base: baseOf(full, match.from, hashes), commands_hash, delta: { from: match.n, at: live.at, parts: live.parts },
+      };
+    }
     if (match.ranged) out.anchor_at = match.from;
   } else if (query.get(TAIL_PARAM) === "1") {
     const start = tailStart(full.turns);

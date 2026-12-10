@@ -13,12 +13,24 @@ import type { HostChatRead } from "./host-chats.ts";
  * A range that starts past 0 (a tail read, ZAC-340 part 2) names its first host turn by id
  * (`anchor`): the server finds it again however its window moved since.
  */
-export interface HostChatBase { n: number; hash: string; from?: number; anchor?: string }
+export interface HostChatBase { n: number; hash: string; from?: number; anchor?: string; live?: HostChatLive }
+
+/**
+ * The turns past a busy read's base, up to the running turn's settled parts (ZAC-340 part 3): the
+ * turns `[n, n + turn)`, and the turn `n + turn`'s first `parts` parts, by the digest of
+ * `JSON.stringify([turns.slice(n, n + turn), turns[n + turn].parts.slice(0, parts)])`. Sent back
+ * (`live`) with `known`, a read that hashes the same there answers that turn from its part `parts`
+ * on (`delta.at`, `delta.parts`): a busy chat's poll moves its new and changed parts, not the whole
+ * turn. A bridge before bundle 1109 ignores `live` and resends the turn whole, as before.
+ */
+export interface HostChatLive { turn: number; parts: number; hash: string }
 
 /** The query parameters a newest read sends back. */
 export const KNOWN_PARAM = "known";
 export const COMMANDS_PARAM = "commands";
 export const ANCHOR_PARAM = "anchor";
+/** `<turn>.<parts>.<hash>`: a base's `live` (HostChatLive), sent back with `known`. */
+export const LIVE_PARAM = "live";
 /** A device with nothing kept asks for the chat's last turns only (`tail=1`): older ones are paged in. */
 export const TAIL_PARAM = "tail";
 /** The turns before the host turn of this id, a page at a time (`page_before=<id>`): a HostChatPage. */
@@ -74,7 +86,17 @@ export const knownParam = (base: HostChatBase): string => (base.from ?? 0) > 0 ?
 
 /** The query a newest read sends its base back with. */
 export function knownQuery(base: HostChatBase): Record<string, string> {
-  return { [KNOWN_PARAM]: knownParam(base), ...((base.from ?? 0) > 0 && base.anchor !== undefined ? { [ANCHOR_PARAM]: base.anchor } : {}) };
+  return {
+    [KNOWN_PARAM]: knownParam(base),
+    ...((base.from ?? 0) > 0 && base.anchor !== undefined ? { [ANCHOR_PARAM]: base.anchor } : {}),
+    ...(base.live !== undefined ? { [LIVE_PARAM]: `${base.live.turn}.${base.live.parts}.${base.live.hash}` } : {}),
+  };
+}
+
+/** A `live` the client sent, or null when it is absent or not one (the open turn is resent whole, no error). */
+export function parseLive(value: string | null): HostChatLive | null {
+  const match = /^(\d{1,7})\.(\d{1,7})\.([A-Za-z0-9_-]{8,64})$/.exec(value ?? "");
+  return match ? { turn: Number(match[1]), parts: Number(match[2]), hash: match[3]! } : null;
 }
 
 /** A `known` the client sent, or null when it is absent or not one (a full read, no error). */
@@ -96,6 +118,10 @@ export function parseKnown(value: string | null): HostChatBase | null {
  * A held read may start past the window's start (`offset`, a tail and the pages read before it).
  * Its base then names its first host turn (`anchor`), and the server says where that turn is now
  * (`anchor_at`): the held turns move with it.
+ *
+ * A delta against the held base's `live` (`delta.at`, `delta.parts`) starts inside a turn: the
+ * held turns up to `at`, then the held turn `at`'s first `parts` parts before the answer's first
+ * turn's parts (that turn's other fields are the answer's).
  */
 export function applyDelta(prev: HostChatRead | null, next: HostChatRead): HostChatRead | null {
   const { delta, commands_same: same, anchor_at: anchorAt, ...rest } = next;
@@ -110,7 +136,16 @@ export function applyDelta(prev: HostChatRead | null, next: HostChatRead): HostC
     offset = (prev.offset ?? 0) + shift;
     const local = delta.from - offset;
     if (offset < 0 || local < 0 || local > prev.turns.length) return null;
-    turns = [...prev.turns.slice(0, local), ...next.turns];
+    if (delta.at === undefined && delta.parts === undefined) turns = [...prev.turns.slice(0, local), ...next.turns];
+    else {
+      // only the very range the held base's `live` names: the turns it covers past `from`, and its parts
+      const live = prev.base?.live;
+      const at = delta.at ?? -1;
+      const held = prev.turns[at - offset];
+      const first = next.turns[0];
+      if (live === undefined || at - delta.from !== live.turn || delta.parts !== live.parts || held === undefined || first === undefined || held.parts.length < live.parts) return null;
+      turns = [...prev.turns.slice(0, at - offset), { ...first, parts: [...held.parts.slice(0, live.parts), ...first.parts] }, ...next.turns.slice(1)];
+    }
   }
   let commands = next.commands;
   if (same === true) {

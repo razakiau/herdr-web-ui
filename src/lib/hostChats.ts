@@ -122,9 +122,10 @@ export async function fetchHostChat(machineId: string, session: string, before?:
     let full = joins ? applyDelta(prev?.read ?? null, answer) : null;
     // what the full read weighs, without serializing all of it: the kept read less the turns the
     // delta replaces, plus the turns it brings (both a tail: none for an unchanged idle chat, the
-    // last host turn for a busy one); write() puts the real size back whenever it serializes
+    // last host turn for a busy one, or its new parts alone); write() puts the real size back whenever it serializes
+    const replaced = full === null ? 0 : full.turns.length - answer.turns.length;
     let size = answer.delta !== undefined && prev && full
-      ? Math.max(0, prev.size - JSON.stringify(prev.read.turns.slice(full.turns.length - answer.turns.length)).length + JSON.stringify(answer.turns).length)
+      ? Math.max(0, prev.size - JSON.stringify(prev.read.turns.slice(replaced)).length + JSON.stringify(full.turns.slice(replaced)).length)
       : answered;
     if (full === null) {
       forgetKept(key);

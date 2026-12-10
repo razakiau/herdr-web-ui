@@ -5,7 +5,7 @@ import type { ConversationTurn } from "../../shared/protocol.ts";
 import { applyDelta, knownParam, knownQuery, PAGE_MAX_CHARS, prependPage, TAIL_MAX_CHARS } from "../../shared/host-chat-delta.ts";
 import { handleMachineRequest } from "../machine-api.ts";
 import type { MachineManager } from "../machines.ts";
-import { DELTA_HEADER, DELTA_LEVEL, deltaRead, pageBefore, prefixHashes, WindowMoved } from "./chat-delta.ts";
+import { clearPrefixCache, DELTA_HEADER, DELTA_LEVEL, deltaRead, pageBefore, prefixHashes, settledParts, takePrefixHashed, WindowMoved } from "./chat-delta.ts";
 
 const turnPair = (i: number, words = `FICTIONAL message ${i}`): ConversationTurn[] => [
   { role: "user", parts: [{ kind: "text", text: words }] } as ConversationTurn,
@@ -281,5 +281,140 @@ describe("CT 208's proxy, first open, for a bridge before bundle 1105", () => {
     const made = deltaRead(chatRead(30), new URLSearchParams({ tail: "1" }));
     const get = proxy(() => made, { [DELTA_HEADER]: DELTA_LEVEL });
     expect((await get("tail=1")).body).toEqual(made);
+  });
+});
+
+describe("a busy chat's poll moves only its running turn's new parts (ZAC-340 part 3)", () => {
+  type Part = ConversationTurn["parts"][number];
+  const tool = (i: number, state?: "running"): Part => ({
+    kind: "tool", name: "Run in terminal", tool_id: "bash", summary: `FICTIONAL step ${i}`, input: `fictional-command --step ${i} ${"-v ".repeat(40)}`,
+    // as little alike as real output, so gzip finds no more to fold than it would there
+    output: state ? "" : Array.from({ length: 30 }, (_, line) => `FICTIONAL ${i}:${line} ${createHash("sha256").update(`${i}:${line}`).digest("hex")}`).join("\n"), command: `fictional-command --step ${i}`, ...(state ? { state } : { exit_code: 0, past: `Ran step ${i}` }),
+  } as Part);
+  /** A chat of `pairs` idle host turns, then one running: `done` tool calls done, the last one running, then streaming text. */
+  const working = (done: number, words = "FICTIONAL thinking", pairs = 3): HostChatRead => {
+    const parts: Part[] = [{ kind: "text", text: "FICTIONAL plan" }, ...Array.from({ length: done }, (_, i) => tool(i)), tool(done, "running"), { kind: "text", text: words }];
+    return chatRead(pairs + 1, { busy: true, status: "working", turns: [...chatRead(pairs).turns, turnPair(pairs, "FICTIONAL do the work")[0]!, { role: "assistant", ts: null, parts } as ConversationTurn] });
+  };
+  const asked = (held: HostChatRead, extra: Record<string, string> = {}) => new URLSearchParams({ ...knownQuery(held.base!), commands: held.commands_hash!, ...extra });
+  const whole = (read: HostChatRead) => deltaRead(read, new URLSearchParams());
+  const bytes = (read: unknown) => JSON.stringify(read).length;
+
+  it("names the running turn's settled parts: up to the first call still running, never the streaming last part", () => {
+    expect(settledParts(working(5).turns.at(-1)!.parts)).toBe(6);
+    expect(settledParts([{ kind: "text", text: "a" }])).toBe(0);
+    expect(settledParts([{ kind: "text", text: "a" }, { kind: "text", text: "b" }])).toBe(1);
+    const base = whole(working(5)).base!;
+    expect(base).toEqual({ n: 6, hash: expect.any(String), live: { turn: 1, parts: 6, hash: expect.any(String) } });
+    // idle: the base holds every turn, nothing is live
+    expect(whole(chatRead(4)).base!.live).toBeUndefined();
+  });
+
+  it("a poll answers the running turn from its first part the client lacks, and the merge is the full read, deep equal", () => {
+    let held = applyDelta(null, whole(working(5)))!;
+    // the call that ran is done, a new one runs, the text streams on
+    for (let done = 6; done < 12; done++) {
+      const now = working(done, `FICTIONAL thinking ${done}`);
+      const answer = deltaRead(now, asked(held));
+      expect(answer.delta).toEqual({ from: 6, at: 7, parts: held.base!.live!.parts });
+      expect(answer.turns).toHaveLength(1);
+      expect(answer.turns[0]!.parts).toEqual(now.turns[7]!.parts.slice(held.base!.live!.parts));
+      held = applyDelta(held, answer)!;
+      expect(held).toEqual(whole(now));
+    }
+  });
+
+  it("an earlier part that changed after all (a settled call's output rewritten) resends the turn whole", () => {
+    const held = applyDelta(null, whole(working(5)))!;
+    const now = working(6);
+    const parts = now.turns[7]!.parts;
+    parts[2] = { ...parts[2]!, output: "FICTIONAL rewritten" } as Part;
+    const answer = deltaRead(now, asked(held));
+    expect(answer.delta).toEqual({ from: 6 });
+    expect(answer.turns).toEqual(now.turns.slice(6));
+    expect(applyDelta(held, answer)).toEqual(whole(now));
+  });
+
+  it("goes on when the turn ended and the next one started; a client that sends no live gets the turn whole, as before", () => {
+    const held = applyDelta(null, whole(working(5)))!;
+    const ended = working(6);
+    const turn = ended.turns[7]!;
+    turn.parts = turn.parts.map((part) => part.kind === "tool" && part.state === "running" ? tool(6) : part);
+    const next = chatRead(5, { busy: true, status: "working", turns: [...ended.turns, ...turnPair(4, "FICTIONAL next")] });
+    const answer = deltaRead(next, asked(held));
+    expect(answer.delta).toEqual({ from: 6, at: 7, parts: 6 });
+    expect(answer.turns).toHaveLength(3);
+    expect(applyDelta(held, answer)).toEqual(whole(next));
+    const { live: _live, ...plain } = knownQuery(held.base!);
+    const old = deltaRead(next, new URLSearchParams(plain));
+    expect(old.delta).toEqual({ from: 6 });
+    expect(old.turns).toEqual(next.turns.slice(6));
+  });
+
+  it("a ranged (tail) base's live delta follows its anchor", () => {
+    const chat = (done: number) => { const read = working(done, "FICTIONAL tail", 30); read.message_ids = Array.from({ length: 31 }, (_, i) => `t${i}`); return read; };
+    const held = applyDelta(null, deltaRead(chat(5), new URLSearchParams({ tail: "1" })))!;
+    expect(held.base).toMatchObject({ from: 42, n: 60, anchor: "t21", live: { turn: 1, parts: 6 } });
+    const answer = deltaRead(chat(7), asked(held, { tail: "1" }));
+    expect(answer).toMatchObject({ delta: { from: 60, at: 61, parts: 6 }, anchor_at: 42 });
+    const merged = applyDelta(held, answer)!;
+    expect(merged.offset).toBe(42);
+    expect(merged.turns).toEqual(chat(7).turns.slice(42));
+    expect(merged.base!.live).toEqual(whole(chat(7)).base!.live);
+  });
+
+  it("a live delta that does not answer the held base's live is refused (the client reads again)", () => {
+    const held = applyDelta(null, whole(working(5)))!;
+    const answer = deltaRead(working(6), asked(held));
+    expect(applyDelta({ ...held, base: { ...held.base!, live: undefined } }, answer)).toBeNull();
+    expect(applyDelta(held, { ...answer, delta: { ...answer.delta!, parts: 2 } })).toBeNull();
+    expect(applyDelta({ ...held, turns: held.turns.slice(0, 7) }, answer)).toBeNull();
+  });
+
+  it("CT 208's proxy passes live on to the bridge, and answers it itself for a bridge that adds no base", async () => {
+    let now = working(5);
+    const seen: string[] = [];
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => { seen.push(new URL(request.url).search); return Response.json(now); } });
+    try {
+      const manager = { endpoint: () => ({ url: `http://127.0.0.1:${server.port}`, token: "FICTIONAL-token" }), trackTerminal: () => () => {} } as unknown as MachineManager;
+      const get = async (query: URLSearchParams) => await (await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc/host-chats/chat?session=s&${query.toString()}`), manager)).json() as HostChatRead;
+      const held = applyDelta(null, await get(new URLSearchParams()))!;
+      now = working(6);
+      const answer = await get(asked(held));
+      expect(seen[1]).toContain("live=");
+      expect(answer.delta).toEqual({ from: 6, at: 7, parts: 6 });
+      expect(applyDelta(held, answer)).toEqual(whole(now));
+    } finally { server.stop(true); }
+  });
+
+  it("re-hashes only what changed: a poll of a busy chat does not hash its unchanged known prefix again", () => {
+    clearPrefixCache();
+    const turns = working(40, "FICTIONAL", 30).turns;
+    const plain = (n: number) => createHash("sha256").update(JSON.stringify(turns.slice(0, n))).digest("base64url").slice(0, 22);
+    expect(prefixHashes(turns, [60, 62]).get(60)).toBe(plain(60));
+    expect(takePrefixHashed()).toBe(bytes(turns) - 2 - 61);
+    expect(prefixHashes(turns, [60, 62]).get(62)).toBe(plain(62));
+    expect(takePrefixHashed()).toBe(0);
+    // a changed turn is never served from the cache: it and the turns after it are hashed again
+    turns[10] = { ...turns[10]!, parts: [{ kind: "text", text: "FICTIONAL changed" }] };
+    expect(prefixHashes(turns, [60, 62]).get(62)).toBe(plain(62));
+    expect(takePrefixHashed()).toBe(bytes(turns.slice(10)) - 2 - (turns.length - 10 - 1));
+  });
+
+  it("measures the bytes a busy chat's poll moves, with many tool calls (printed: before / after)", () => {
+    const rows: string[] = ["| tool calls in the running turn | poll before (whole turn) | poll after (live) | gzip before | gzip after |", "|---:|---:|---:|---:|---:|"];
+    const gzip = (read: unknown) => Bun.gzipSync(JSON.stringify(read)).length;
+    for (const done of [10, 50, 150]) {
+      const held = applyDelta(null, whole(working(done)))!;
+      const now = working(done + 1, "FICTIONAL thinking on");
+      const { live: _live, ...plain } = knownQuery(held.base!);
+      const old = deltaRead(now, new URLSearchParams({ ...plain, commands: held.commands_hash! }));
+      const live = deltaRead(now, asked(held));
+      const [before, after] = [bytes(old), bytes(live)];
+      rows.push(`| ${done + 2} | ${before} B | ${after} B | ${gzip(old)} B | ${gzip(live)} B |`);
+      // what is left is the read's other fields, the same however long the turn grew
+      expect(after * 5).toBeLessThan(before);
+    }
+    console.log(rows.join("\n"));
   });
 });
