@@ -8,7 +8,8 @@ import type { ServerMessage } from "../../shared/protocol.ts";
 import type { HostChatRead, AgentHostState } from "../../shared/host-chats.ts";
 import { descriptorPath, type BridgeDescriptor } from "../bridge.ts";
 import { createServer } from "../index.ts";
-import { handleMachineRequest } from "../machine-api.ts";
+import { handleMachineRequest, MACHINE_PROXY_PATH } from "../machine-api.ts";
+import { CUT_MARK, PREVIEW_CHARS } from "../../shared/host-chat-parts.ts";
 import type { MachineManager } from "../machines.ts";
 import { AgentHostConnection, AgentHostError } from "./connection.ts";
 import { fakeAgentHost, reducedChat, toolCallActions, type FakeAgentHost, type FakeAgentHostSeed } from "./fake-host.ts";
@@ -1972,6 +1973,74 @@ describe("host chat image and tool-output routes", () => {
     expect(await call(r, path("c2"))).toEqual({ status: 200, json: { output: LONG_OUTPUT } });
     const unknown = await call(r, path("c9"));
     expect({ status: unknown.status, code: unknown.json.error.code }).toEqual({ status: 404, code: "not_found" });
+  });
+});
+
+describe("a long turn's hidden bulk goes as a preview, read whole by its part_ref (ZAC-340 part 4)", () => {
+  const THOUGHT = `FICTIONAL first line of thought\n${"FICTIONAL reasoning goes on. ".repeat(80)}`;
+  const OUTPUT = Array.from({ length: 60 }, (_, i) => `FICTIONAL output line ${i}`).join("\n");
+  const CONTENT = "FICTIONAL file body line\n".repeat(200);
+  const INPUT = JSON.stringify({ filePath: "/tmp/fictional/a.ts", content: CONTENT });
+  const SHORT = JSON.stringify({ command: "fictional-command --short" });
+  const toolCall = (id: string, toolName: string, toolInput: string, output: string) => ({ kind: "toolCall", toolCall: {
+    toolCallId: id, toolName, displayName: toolName, status: "completed", invocationMessage: `FICTIONAL ${toolName}`, confirmed: "not-needed", toolInput,
+    success: true, pastTenseMessage: `FICTIONAL did ${toolName}`, content: [{ type: "text", text: output }],
+  } });
+  const long = (id: string, extra: unknown[] = []): Turn => ({ ...turn(id, "FICTIONAL work"), responseParts: [
+    { kind: "reasoning", id: `${id}-r`, content: THOUGHT },
+    toolCall(`${id}-c1`, "create", INPUT, OUTPUT),
+    toolCall(`${id}-c2`, "bash", SHORT, "FICTIONAL short output"),
+    toolCall(`${id}-c3`, "manage_todo_list", JSON.stringify({ todoList: [{ title: "FICTIONAL ".repeat(200) }] }), "FICTIONAL ".repeat(200)),
+    { kind: "markdown", id: `${id}-m`, content: "FICTIONAL done" },
+    ...extra,
+  ] } as unknown as Turn);
+  const path = (q: Record<string, string>) => `/api/host-chats/chat/part?${new URLSearchParams({ session: sessionUri(1), ...q }).toString()}`;
+  const chatPath = `/api/host-chats/chat?session=${encodeURIComponent(sessionUri(1))}`;
+
+  it("every read cuts a call's long output and input and long reasoning, and says how long each was", async () => {
+    const r = await rig({ chats: { [chatUri(1)]: chatState(1, { turns: [turn("t0", "FICTIONAL hi"), long("t1")] }), [chatUri(2)]: chatState(2) } });
+    const read = (await call(r, chatPath)).json as HostChatRead;
+    const [thought, created, ran, todo, done] = read.turns[3]!.parts;
+    expect(thought).toEqual({ kind: "thinking", text: `${THOUGHT.slice(0, PREVIEW_CHARS)}${CUT_MARK}`, text_cut: THOUGHT.length, part_ref: "t1:0" });
+    expect(created).toMatchObject({ kind: "tool", output: `${OUTPUT.slice(0, PREVIEW_CHARS)}${CUT_MARK}`, output_cut: OUTPUT.length, input_cut: INPUT.length, part_ref: "t1:1" });
+    // still JSON, its short fields whole: the row's line reads the file it names before it opens
+    const input = JSON.parse((created as { input: string }).input) as Record<string, string>;
+    expect(input).toEqual({ filePath: "/tmp/fictional/a.ts", content: `${CONTENT.slice(0, PREVIEW_CHARS)}${CUT_MARK}` });
+    // short fields, and a todo call (the plan row reads it before it opens), go whole
+    expect(ran).toMatchObject({ input: SHORT, output: "FICTIONAL short output" });
+    expect(ran).not.toHaveProperty("part_ref");
+    expect(todo).not.toHaveProperty("part_ref");
+    expect((todo as { output: string }).output).toBe("FICTIONAL ".repeat(200));
+    expect(done).toEqual({ kind: "text", text: "FICTIONAL done" });
+    // the tail a first open reads, and the page before a turn, are cut the same
+    const tail = (await call(r, `${chatPath}&tail=1`)).json as HostChatRead;
+    expect(tail.turns.at(-1)).toEqual(read.turns[3]);
+    expect(JSON.stringify(read)).not.toContain(CONTENT);
+  });
+
+  it("chat/part answers the part whole, as the read had it before the cut; an unknown one is 404", async () => {
+    const r = await rig({ chats: { [chatUri(1)]: chatState(1, { turns: [turn("t0", "FICTIONAL hi"), long("t1")], activeTurn: { ...long("turn-live"), state: undefined } }), [chatUri(2)]: chatState(2) } });
+    const read = (await call(r, chatPath)).json as HostChatRead;
+    const cut = read.turns.flatMap((each) => each.parts).filter((part) => "part_ref" in part && part.part_ref !== undefined) as Array<{ part_ref: string }>;
+    expect(cut.map((part) => part.part_ref)).toEqual(["t1:0", "t1:1", "turn-live:0", "turn-live:1"]);
+    expect(await call(r, path({ ref: "t1:0" }))).toEqual({ status: 200, json: { part: { kind: "thinking", text: THOUGHT } } });
+    const whole = await call(r, path({ ref: "t1:1" }));
+    expect(whole.status).toBe(200);
+    expect(whole.json.part).toMatchObject({ kind: "tool", name: "create", tool_id: "create", input: INPUT, output: OUTPUT });
+    expect(whole.json.part).not.toHaveProperty("part_ref");
+    // the running turn's, by its own id
+    expect((await call(r, path({ ref: "turn-live:1" }))).json.part).toMatchObject({ input: INPUT, output: OUTPUT });
+    // a text part, a part past the turn's end, a turn the chat does not hold
+    for (const ref of ["t1:4", "t1:9", "t9:0"]) {
+      const answer = await call(r, path({ ref }));
+      expect({ ref, status: answer.status, code: answer.json.error.code }).toEqual({ ref, status: 404, code: "not_found" });
+    }
+    for (const ref of ["", "t1", "t1:x", "t1:-1", ":1"]) expect({ ref, status: (await call(r, path({ ref }))).status }).toEqual({ ref, status: 400 });
+    expect((await call(r, path({ session: sessionUri(9), ref: "t1:0" }))).status).toBe(404);
+  });
+
+  it("the PC proxy passes chat/part", () => {
+    expect(MACHINE_PROXY_PATH.test("host-chats/chat/part")).toBe(true);
   });
 });
 

@@ -66,9 +66,11 @@ import { nextHandoffTitle } from "../../shared/handoff-title.ts";
 import { badRequest, conflictResponse, errorResponse, isJsonObject, jsonResponse } from "../http.ts";
 import { workOf } from "./artifacts.ts";
 import { digestOf } from "../goals/judge.ts";
-import { agentsFrom, ANSWER_REF, commandsFrom, currentQuestion, editKind, fileEditOf, pathOf, turnEdits, imageOf, modelOutputs, modelSelection, modelsFrom, openRequests, pendingToolCalls, PROVIDER, readFrom, rowsFrom, answerSettled, skillsFrom, subagentChats, toolOutputOf, type ReadContext } from "./chats.ts";
+import { agentsFrom, ANSWER_REF, commandsFrom, currentQuestion, editKind, fileEditOf, pathOf, turnEdits, imageOf, modelOutputs, modelSelection, modelsFrom, openRequests, pendingToolCalls, PROVIDER, partOf, readFrom, rowsFrom, answerSettled, skillsFrom, subagentChats, toolOutputOf, type ReadContext } from "./chats.ts";
 import { AgentHostError } from "./connection.ts";
 import { chatAnswer, DELTA_HEADER, DELTA_LEVEL, WindowMoved } from "./chat-delta.ts";
+import { cutRead } from "./chat-parts.ts";
+import { parsePartRef, PART_ROUTE, type HostChatPart } from "../../shared/host-chat-parts.ts";
 import type { AsyncAskStore, AsyncField, AsyncQuestion } from "./async-ask.ts";
 import { askHandoffText, HANDOFF_WAIT_MS, handoffJob, handoffRunning, startContinue, startHandoff, type HandoffDone } from "./handoff.ts";
 
@@ -290,6 +292,7 @@ const GETS: Record<string, Handler> = {
   "chats": async ({ host, asks }) => { connected(host); return jsonResponse({ chats: rowsWithAsks(host, asks) }); },
   "costs": readCosts,
   "chat": readChat,
+  [PART_ROUTE]: readPart,
   "models": listModels,
   "image": readImage,
   "tool-output": readToolOutput,
@@ -616,7 +619,7 @@ async function readChat(call: Call): Promise<Response> {
   if (isWorker(call, session)) {
     const chat = await workerChat(call, session);
     // its questions and approvals are its parent's to show: a worker chat's read asks nothing
-    return newestRead(call, { ...readFrom(session, chat.title, chat, contextOf(call.host)), prompt: null });
+    return newestRead(call, cutRead({ ...readFrom(session, chat.title, chat, contextOf(call.host)), prompt: null }));
   }
   const before = call.url.searchParams.get("before");
   let { channel, chat } = await watched(call, session);
@@ -627,8 +630,27 @@ async function readChat(call: Call): Promise<Response> {
   }
   await followSubagents(call, session, chat);
   const skills = await sessionSkills(call.host, session);
-  const read = readFrom(session, titleOf(call.host, session), call.host.chat(session) ?? chat, contextOf(call.host, session, skills, call.asks), restoredRead(call.host, session));
+  // a long turn's hidden bulk goes as a preview, before anything hashes the read (ZAC-340 part 4)
+  const read = cutRead(readFrom(session, titleOf(call.host, session), call.host.chat(session) ?? chat, contextOf(call.host, session, skills, call.asks), restoredRead(call.host, session)));
   return before ? jsonResponse(read) : newestRead(call, read);
+}
+
+/**
+ * One part a read sent cut, whole (GET chat/part?session=&ref=<part_ref>): read from the chat as
+ * a read makes its turns, the named host turn alone. 404 when the chat no longer holds the turn, or
+ * the part there is no call or reasoning (the client keeps the preview).
+ */
+async function readPart(call: Call): Promise<Response> {
+  const session = call.url.searchParams.get("session") ?? "";
+  if (session === "") return badRequest("missing_session", "session is required");
+  const ref = parsePartRef(call.url.searchParams.get("ref") ?? "");
+  if (ref === null) return badRequest("missing_ref", "ref is a part_ref: <turn id>:<index>");
+  connected(call.host);
+  const worker = isWorker(call, session);
+  const chat = worker ? await workerChat(call, session) : (await watched(call, session)).chat;
+  const found = partOf(chat, ref.turn, ref.index, worker ? contextOf(call.host) : contextOf(call.host, session, undefined, call.asks));
+  if (found === null || (found.kind !== "tool" && found.kind !== "thinking")) return noRef("part");
+  return jsonResponse({ part: found } satisfies HostChatPart);
 }
 
 /** A newest read (no `before`) with its `base`, and only what changed past the client's `known` (ZAC-340). */

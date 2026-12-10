@@ -383,7 +383,11 @@ export interface ToolEdit { path: string; added: number; removed: number; kind?:
 export type ConversationPart =
   | { kind: "text"; text: string; phase?: "commentary" | "final_answer" }
   /** the agent's reasoning block; the client folds it and shows it only on request */
-  | { kind: "thinking"; text: string }
+  | {
+    kind: "thinking"; text: string;
+    /** a host chat's reasoning cut to a preview (shared/host-chat-parts.ts): `text`'s whole length, and the ref GET host-chats/chat/part reads it whole by */
+    text_cut?: number; part_ref?: string;
+  }
   | { kind: "skill"; skill: SkillActivity }
   /** `error`: the call failed (the agent recorded it so, or its output says a command exited non-zero) */
   | {
@@ -393,6 +397,11 @@ export type ConversationPart =
     skill?: SkillActivity;
     /** set when `output` was cut: the call's id, for GET /api/pane/conversation/tool-output (a host chat's: GET /api/host-chats/tool-output), and the whole output's length */
     output_ref?: string; output_size?: number;
+    /**
+     * a host chat's call cut to a preview (shared/host-chat-parts.ts): the whole length of `output`
+     * and of `input` as the read had them, and the ref GET host-chats/chat/part reads them whole by
+     */
+    output_cut?: number; input_cut?: number; part_ref?: string;
     /** images the call returned (pi reads a picture into the result); same fetch as a user image (a host chat's: GET /api/host-chats/image) */
     images?: { media_type: string; ref: string }[];
     /** the agent's own id for the call (Claude `tool_use.id`, Codex `call_id`); absent from other agents and older servers */

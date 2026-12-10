@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
 
 import type { HostChatRead } from "../../shared/host-chats.ts";
-import type { ConversationResponse, ConversationTurn } from "../../shared/protocol.ts";
+import type { ConversationPart, ConversationResponse, ConversationTurn } from "../../shared/protocol.ts";
 import { ApiError } from "./api.ts";
 import { forgetKeptContexts, hostSource, keepContext, keepShownRead, paneSource, HOST_WATCH_MS } from "./chatSource.ts";
 import { ConversationRefresh } from "./conversationRefresh.ts";
+import { forgetWholeParts, keptWholePart, loadWholePart } from "./wholePart.ts";
 import { noteHostChatMessage, noteHostChatStreamOpen, setHostReadStore } from "./hostChats.ts";
 import type { MachineApi } from "./machineContext.tsx";
 import { chatAnswer, WindowMoved } from "../../server/agent-host/chat-delta.ts";
@@ -78,6 +79,48 @@ describe("hostSource", () => {
     }) as typeof fetch;
     expect(await hostSource("m", "s").toolOutput("call-1")).toBe("FICTIONAL whole");
     expect(urls).toEqual(["/api/machines/m/host-chats/tool-output?session=s&ref=call-1"]);
+  });
+
+  it("a cut part opened is read whole once from chat/part, kept, and laid over the preview (ZAC-340 part 4)", async () => {
+    forgetWholeParts();
+    const urls: string[] = [];
+    const whole = { kind: "tool", name: "create", tool_id: "create", summary: "", input: "{\"content\":\"FICTIONAL whole input\"}", output: "FICTIONAL whole output", output_ref: "c1", output_size: 9000 };
+    let answer: unknown = { part: whole };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return answer === null ? new Response("{}", { status: 404 }) : new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const source = hostSource("m", "s");
+    const cut: Extract<ConversationPart, { kind: "tool" }> = { kind: "tool", name: "create", tool_id: "create", summary: "", input: "{\"content\":\"FICTIONAL…\"}", output: "FICTIONAL…", output_cut: 9000, input_cut: 40_000, part_ref: "turn-1:3" };
+    expect(keptWholePart(source, cut)).toBeNull();
+    // two rows asking at once share one read
+    const [first, second] = await Promise.all([loadWholePart(source, cut), loadWholePart(source, cut)]);
+    expect(urls).toEqual(["/api/machines/m/host-chats/chat/part?session=s&ref=turn-1%3A3"]);
+    expect(first).toEqual({ kind: "tool", name: "create", tool_id: "create", summary: "", input: whole.input, output: whole.output, output_ref: "c1", output_size: 9000 });
+    expect(second).toEqual(first);
+    // kept: the next poll's copy of the same part is whole at once, no read
+    expect(keptWholePart(source, { ...cut })).toEqual(first);
+    expect(await loadWholePart(source, { ...cut })).toEqual(first);
+    expect(urls).toHaveLength(1);
+    // a part that came whole is itself; another chat's same ref is its own read
+    const plain = { kind: "thinking" as const, text: "FICTIONAL short" };
+    expect(await loadWholePart(source, plain)).toBe(plain);
+    // a running call that grew is read again
+    answer = { part: { ...whole, output: "FICTIONAL grown" } };
+    expect((await loadWholePart(source, { ...cut, output_cut: 9500 })).output).toBe("FICTIONAL grown");
+    expect(urls).toHaveLength(2);
+    // an answer that is another part, or no answer: rejected, nothing kept (the row keeps the preview)
+    answer = { part: { ...whole, name: "bash", tool_id: "bash" } };
+    expect(await loadWholePart(source, { ...cut, part_ref: "turn-1:4" }).catch(() => "kept the preview")).toBe("kept the preview");
+    answer = null;
+    const thought: Extract<ConversationPart, { kind: "thinking" }> = { kind: "thinking", text: "FICTIONAL…", text_cut: 3000, part_ref: "turn-1:0" };
+    expect(await loadWholePart(source, thought).catch(() => "kept the preview")).toBe("kept the preview");
+    expect(keptWholePart(source, thought)).toBeNull();
+    // a retry once the PC answers
+    answer = { part: { kind: "thinking", text: "FICTIONAL whole thought" } };
+    expect(await loadWholePart(source, thought)).toEqual({ kind: "thinking", text: "FICTIONAL whole thought" });
+    // a pane's chat reads no parts
+    expect(await loadWholePart({ key: "pane", part: undefined }, thought).catch(() => "no parts")).toBe("no parts");
   });
 
   it("an older page is only the turns the host put ahead of the ones shown, under the host's next cursor", async () => {

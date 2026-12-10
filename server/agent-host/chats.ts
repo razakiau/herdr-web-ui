@@ -786,6 +786,19 @@ export function turnsFrom(chat: ChatState, context?: ReadContext): ConversationT
   });
 }
 
+/**
+ * The part a read's `part_ref` names (shared/host-chat-parts.ts), whole: the answer half of the host
+ * turn `turnId`, made as turnsFrom makes it, at `index`. Null when the chat holds no such turn or part.
+ */
+export function partOf(chat: ChatState, turnId: string, index: number, context?: ReadContext): ConversationPart | null {
+  const active = chat.activeTurn?.id === turnId ? chat.activeTurn : undefined;
+  const turn = active ?? chat.turns.find((each) => each.id === turnId);
+  if (turn === undefined) return null;
+  // that turn alone, as the newest one when it was (its parts do not read the turns around it)
+  const alone: ChatState = { ...chat, turns: active ? [] : [turn as Turn], activeTurn: active };
+  return turnsFrom(alone, context)[1]?.parts[index] ?? null;
+}
+
 /** A user image's ref is `turn:<turnId>:<index>`; a tool's is `<toolCallId>:<index>`. */
 const USER_REF = "turn:";
 

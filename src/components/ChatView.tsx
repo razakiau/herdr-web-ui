@@ -29,13 +29,14 @@ import { mcpCall, mcpWordsSayMore } from "../lib/mcpCall.ts";
 import { McpIcon } from "./McpIcon.tsx";
 import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
 import { useWholeOutput as useScopedOutput } from "../lib/useWholeOutput.ts";
+import { useWholePart } from "../lib/wholePart.ts";
 import { turnSkills } from "../lib/skillActivity.ts";
 import { ApiError } from "../lib/api.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { attachmentFileName, mentionFileName, type GalleryImage } from "../lib/imageViewer.ts";
 import { useMachineApi } from "../lib/machineContext.tsx";
 import { toTranscriptMessages, type TranscriptMessage } from "../lib/transcript.ts";
-import { isLiveWorkTurn, isWaitingWorkTurn, formatWorkDuration, splitTurn, todoGroups, visibleWorkParts, workFailed, workStartsOpen, workSummary, type TodoAttempt, type TodoGroup, type ToolPart as ToolPartType } from "../lib/workBlocks.ts";
+import { isLiveWorkTurn, isWaitingWorkTurn, formatWorkDuration, splitTurn, todoGroups, visibleWorkParts, workFailed, workStartsOpen, workSummary, type ThinkingPart, type TodoAttempt, type TodoGroup, type ToolPart as ToolPartType } from "../lib/workBlocks.ts";
 import { phaseRows, planRows, taskRows, todoRows, type ChecklistRow } from "../lib/checklist.ts";
 import { isTodoTool, parseTodoAnswer, todoCallSummary, type TodoItem, type TodoStatus } from "../lib/todos.ts";
 import { formatGoalTime, turnGoal, type GoalState, type GoalStatus } from "../lib/goals.ts";
@@ -96,7 +97,7 @@ import { isSubagentTarget, RevealedSubagentContext, SubagentRow, type SubagentTa
 import { QuestionSummary } from "./QuestionSummary.tsx";
 
 /** Where this chat reads (a pane, a host chat), for what its rows fetch on request: a tool call's whole output, a picture. */
-const ChatSourceContext = createContext<ChatSource | null>(null);
+export const ChatSourceContext = createContext<ChatSource | null>(null);
 /**
  * A host chat's subagent row reads the subagent's own chat through this: its turns, by its chat URI.
  * Null for a pane, whose agents make no subagent parts.
@@ -522,12 +523,15 @@ function ToolImages({ paneId, part }: { paneId: string; part: ToolPartType }) {
  * verb table knows reads as verb + object, and its id moves to the title and the opened detail;
  * any other keeps its id in front, as the agent names it.
  */
-function WorkRow({ paneId, part, stateKey, state }: { paneId: string; part: ToolPartType; stateKey: string; state?: TodoAttempt["state"] }) {
+function WorkRow({ paneId, part: given, stateKey, state }: { paneId: string; part: ToolPartType; stateKey: string; state?: TodoAttempt["state"] }) {
   const t = useT();
   // the files an output names open from it ("saved /tmp/shot/t0.png")
   const openFile = useContext(OpenFileContext);
   const [chosen, setOpen] = useChatRowToggle(stateKey, false);
   const open = chosen === true;
+  // a host chat's long call came cut: opened, it is read whole (ZAC-340 part 4)
+  const shown = useWholePart(useContext(ChatSourceContext), given, open);
+  const part = shown.part;
   const whole = useWholeOutput(part.output_ref);
   const summary = part.arguments_omitted ? t("Arguments omitted (too large)") : todoCallSummary(part) ?? part.summary;
   // reads the call's input: once per call, not on every poll of the transcript
@@ -548,7 +552,7 @@ function WorkRow({ paneId, part, stateKey, state }: { paneId: string; part: Tool
       {part.error && (narration || verb !== null) && <>{" "}<span className="work-row-failed">{t("failed")}</span></>}
       {stateWord !== null && <>{" "}<span className={state === "error" ? "work-row-failed" : `work-row-state is-${state}`}>{stateWord}</span></>}
     </button>
-    {open && <div className="work-row-detail">{verb !== null && <p className="work-row-tool">{part.name}</p>}<ToolInputView part={part} /><ToolImages paneId={paneId} part={part} />{output.length > 0 && <section className="chat-tool-output"><h4>{t(part.error ? "Error" : "Output")}</h4><pre className={`chat-tool-io${whole.text !== null ? " is-whole" : ""}`}>{linkFilePaths(output, openFile)}</pre>
+    {open && <div className="work-row-detail">{verb !== null && <p className="work-row-tool">{part.name}</p>}<WholePartNote state={shown.state} retry={shown.retry} /><ToolInputView part={part} /><ToolImages paneId={paneId} part={part} />{output.length > 0 && <section className="chat-tool-output"><h4>{t(part.error ? "Error" : "Output")}</h4><pre className={`chat-tool-io${whole.text !== null ? " is-whole" : ""}`}>{linkFilePaths(output, openFile)}</pre>
       {part.output_ref !== undefined && whole.text === null && <button type="button" className="btn btn-ghost chat-tool-more" disabled={whole.state === "loading"} onClick={whole.load}>
         {t(whole.state === "loading" ? "Loading the whole output…" : whole.state === "failed" ? "Couldn't load the whole output — retry" : "Show the whole output ({size} characters)", { size: formatTokens(part.output_size ?? 0) })}
       </button>}</section>}</div>}
@@ -595,16 +599,26 @@ function TodoGroupRow({ paneId, group, stateKeyOf }: { paneId: string; group: To
   </div>;
 }
 
-function ThinkingRow({ text, stateKey }: { text: string; stateKey: string }) {
+/** Over an opened row whose part came cut: the rest being read, or a retry when it could not be (the preview stays). */
+function WholePartNote({ state, retry }: { state: "whole" | "loading" | "failed"; retry: () => void }) {
+  const t = useT();
+  if (state === "whole") return null;
+  return state === "loading" ? <p className="work-row-empty" role="status">{t("Loading the rest…")}</p>
+    : <p className="work-row-empty">{t("Couldn't load the rest")} <button type="button" className="btn btn-ghost" onClick={retry}>{t("Retry")}</button></p>;
+}
+
+function ThinkingRow({ part, stateKey }: { part: ThinkingPart; stateKey: string }) {
   const t = useT();
   const [chosen, setOpen] = useChatRowToggle(stateKey, false);
   const open = chosen === true;
+  const shown = useWholePart(useContext(ChatSourceContext), part, open);
+  const text = shown.part.text;
   return <div className="work-row work-row-thinking">
     <button type="button" className="work-row-head" aria-expanded={open} onClick={() => setOpen(!open)}>
       <span className="work-row-caret" aria-hidden="true">{open ? <ChevronDown /> : <ChevronRight />}</span>
       <span className="work-row-name">{t("thinking")}</span>
     </button>
-    {open && <div className="work-row-detail work-thinking-text">{text}</div>}
+    {open && <div className="work-row-detail work-thinking-text"><WholePartNote state={shown.state} retry={shown.retry} />{text}</div>}
   </div>;
 }
 
@@ -612,11 +626,14 @@ function ThinkingRow({ text, stateKey }: { text: string; stateKey: string }) {
  * Reasoning as VS Code's thinking part shows it: "Thinking" and the first of its words on one line,
  * the whole of it, as markdown, on request.
  */
-function VscodeThinkingRow({ text, stateKey }: { text: string; stateKey: string }) {
+function VscodeThinkingRow({ part, stateKey }: { part: ThinkingPart; stateKey: string }) {
   const t = useT();
   const [chosen, setOpen] = useChatRowToggle(stateKey, false);
   const open = chosen === true;
-  const preview = text.replace(/[*_`#>]/g, "").split("\n").find((line) => line.trim().length > 0)?.trim() ?? "";
+  // the preview a cut part came with holds its first line: the rest is read when it opens
+  const shown = useWholePart(useContext(ChatSourceContext), part, open);
+  const text = shown.part.text;
+  const preview = part.text.replace(/[*_`#>]/g, "").split("\n").find((line) => line.trim().length > 0)?.trim() ?? "";
   return <div className="work-row is-vscode work-row-reasoning">
     <div className="work-row-line">
       <button type="button" className="work-row-head" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -624,7 +641,7 @@ function VscodeThinkingRow({ text, stateKey }: { text: string; stateKey: string 
         <span className="work-row-text"><span className="work-reasoning-word">{t("Thinking")}</span>{!open && preview.length > 0 && <span className="work-reasoning-preview"> {preview}</span>}</span>
       </button>
     </div>
-    {open && <div className="work-row-detail work-reasoning-text"><Markdown style="vscode">{text}</Markdown></div>}
+    {open && <div className="work-row-detail work-reasoning-text"><WholePartNote state={shown.state} retry={shown.retry} /><Markdown style="vscode">{text}</Markdown></div>}
   </div>;
 }
 
@@ -673,7 +690,7 @@ function WorkBlockView({ paneId, parts, turnParts, rowKey, duration, live, waiti
     {/* the rows open and fold at the block's measured height; folded and settled, they are not drawn */}
     <AnimatedHeight open={open} animateContent={false}>
       <div className="work-block-rows" onFocus={keepOpen} onClick={keepOpen}>{visible.map((part, index) =>
-        part.kind === "thinking" ? <ThinkingRow key={index} stateKey={`thinking:${parts.indexOf(part)}`} text={part.text} />
+        part.kind === "thinking" ? <ThinkingRow key={index} stateKey={`thinking:${parts.indexOf(part)}`} part={part} />
           : part.kind === "text" ? <div key={index} className="work-narration"><Markdown>{part.text}</Markdown></div>
             : part.kind === "tool" ? groups.has(part) ? <TodoGroupRow key={groups.get(part)!.id} paneId={paneId} group={groups.get(part)!} stateKeyOf={toolKey} />
               : grouped.has(part) ? null : <WorkRow key={index} stateKey={toolKey(part)} paneId={paneId} part={part} /> : null)}
@@ -797,10 +814,13 @@ function ToolOutput({ part, output, whole }: { part: ToolPartType; output: strin
  * then what it did (`past`, else what it set out to do). A terminal call reads "Ran `cmd`" and opens
  * to its output; a file it read or changed is a pill that opens the viewer.
  */
-function VscodeWorkRow({ part, stateKey }: { part: ToolPartType; stateKey: string }) {
+function VscodeWorkRow({ part: given, stateKey }: { part: ToolPartType; stateKey: string }) {
   const t = useT();
   const [chosen, setOpen] = useChatRowToggle(stateKey, false);
   const open = chosen === true;
+  // a host chat's long call came cut: opened, it is read whole (ZAC-340 part 4)
+  const shown = useWholePart(useContext(ChatSourceContext), given, open);
+  const part = shown.part;
   const whole = useWholeOutput(part.output_ref);
   const kind = toolKind(part);
   const Icon = toolIcon(kind, part.state === "skipped" || part.state === "denied" ? "skipped" : part.error ? "failed" : "done");
@@ -845,6 +865,7 @@ function VscodeWorkRow({ part, stateKey }: { part: ToolPartType; stateKey: strin
     </div>
     {diffable.length > 0 && <EditChips edits={diffable} stateKey={stateKey} />}
     {open && <div className="work-row-detail">
+      <WholePartNote state={shown.state} retry={shown.retry} />
       {command !== null
         // VS Code's terminal part: the command line as a code block, its output under it
         ? <><pre className="work-row-command"><code>{command}</code></pre>
@@ -930,7 +951,7 @@ function VscodeWorkBlockView({ paneId, parts, live, waiting, defaultOpen, stateK
       </button>
       <AnimatedHeight open={open} animateContent={false}>
         <div className="work-block-rows" onFocus={keepOpen} onClick={keepOpen}>{visible.map((part, index) =>
-          part.kind === "thinking" ? <VscodeThinkingRow key={index} stateKey={`thinking:${offset + parts.indexOf(part)}`} text={part.text} />
+          part.kind === "thinking" ? <VscodeThinkingRow key={index} stateKey={`thinking:${offset + parts.indexOf(part)}`} part={part} />
             : part.kind === "text" ? <div key={index} className="work-narration"><Markdown style="vscode">{part.text}</Markdown></div>
               : part.kind === "tool" ? <VscodeWorkRow key={index} stateKey={`tool:${offset + parts.indexOf(part)}`} part={part} /> : null)}
         </div>
