@@ -127,6 +127,8 @@ export const CHAT_JA: Record<string, string> = {
   "Show the whole output ({size} characters)": "出力全体を表示 ({size} 文字)",
   "Loading the whole output…": "出力全体を読み込んでいます…",
   "Couldn't load the whole output — retry": "出力全体を読み込めませんでした — 再試行",
+  "Loading the rest…": "残りを読み込んでいます…",
+  "Couldn't load the rest": "残りを読み込めませんでした",
   "running": "実行中",
   "done": "完了",
   "cancelled": "キャンセル",

@@ -4,7 +4,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import type { ConversationTurn } from "../../shared/protocol.ts";
 import { SettingsProvider } from "../lib/settings.ts";
-import { changesLine, groupStartsOpen, Turn, standaloneRuns } from "./ChatView.tsx";
+import { changesLine, ChatSourceContext, groupStartsOpen, Turn, standaloneRuns } from "./ChatView.tsx";
+import type { ChatSource } from "../lib/chatSource.ts";
+import { forgetWholeParts, loadWholePart } from "../lib/wholePart.ts";
 import { ChatRowMemoryContext } from "../lib/chatRowState.tsx";
 import { readFrom } from "../../server/agent-host/chats.ts";
 import { nextTurnText } from "../../server/goals/runner.ts";
@@ -587,5 +589,84 @@ describe("an answered async question in a user turn (ask_user_async, ZAC-326)", 
     expect(words(html)).toContain("You were away · Change");
     expect(html).not.toContain("Assumed answer to");
     expect(html.indexOf("FICTIONAL also do X")).toBeLessThan(html.indexOf("Assumed:"));
+  });
+});
+
+describe("a host chat's cut part, opened (ZAC-340 part 4)", () => {
+  const WHOLE_INPUT = "{\"filePath\":\"/tmp/x.ts\",\"content\":\"FICTIONAL whole content\"}";
+  const cutCall = { kind: "tool" as const, name: "create", tool_id: "create", summary: "FICTIONAL creating", past: "FICTIONAL created x.ts", input: "{\"filePath\":\"/tmp/x.ts\",\"content\":\"FICTIONAL preview…\"}", output: "FICTIONAL output preview…", output_cut: 5000, input_cut: WHOLE_INPUT.length, part_ref: "turn-1:1" };
+  const cutThought = { kind: "thinking" as const, text: "FICTIONAL first line\nFICTIONAL preview…", text_cut: 3000, part_ref: "turn-1:0" };
+  const turn: ConversationTurn = { role: "assistant", ts: "2026-01-01T00:00:00.000Z", end_ts: "2026-01-01T00:00:07.000Z", parts: [cutThought, cutCall, { kind: "text", text: "FICTIONAL done" }] };
+  const asked: string[] = [];
+  const source = { key: "host:m:s", image: () => "", toolOutput: async () => "", read: async () => { throw new Error("unused"); },
+    part: async (ref: string) => { asked.push(ref); return ref === "turn-1:0" ? { kind: "thinking", text: "FICTIONAL first line\nFICTIONAL preview, then the FICTIONAL whole thought" } : { ...cutCall, output_cut: undefined, input_cut: undefined, part_ref: undefined, input: WHOLE_INPUT, output: "FICTIONAL output preview, then the FICTIONAL whole output" }; } } as unknown as ChatSource;
+  const shown = (style: "vscode" | "classic", rows: Record<string, boolean>): string => {
+    const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
+    Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
+    const memory = { toggles: new Map<string, boolean | null>([["work", true], ...Object.entries(rows)]), outputs: new Map<string, string>() };
+    try {
+      return renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(ChatSourceContext.Provider, { value: source, children: createElement(ChatRowMemoryContext.Provider, { value: memory, children: createElement(Turn, { paneId: "", turn, live: false, waiting: false, showThinking: true, style }) }) }) }));
+    } finally {
+      if (saved) Object.defineProperty(navigator, "languages", saved);
+      else Reflect.deleteProperty(navigator, "languages");
+    }
+  };
+
+  it("closed, the rows show the preview and its first line; opened, the rest loads, then shows whole", async () => {
+    forgetWholeParts();
+    for (const style of ["vscode", "classic"] as const) {
+      const closed = shown(style, {});
+      expect(closed).not.toContain("Loading the rest");
+      expect(closed).not.toContain("FICTIONAL whole");
+      const opening = shown(style, { "tool:1": true, "thinking:0": true });
+      expect(opening).toContain("Loading the rest…");
+      expect(opening).toContain("FICTIONAL output preview…");
+    }
+    expect(shown("vscode", {})).toContain("FICTIONAL first line");
+    await loadWholePart(source, cutCall);
+    await loadWholePart(source, cutThought);
+    expect(asked).toEqual(["turn-1:1", "turn-1:0"]);
+    for (const style of ["vscode", "classic"] as const) {
+      const open = shown(style, { "tool:1": true, "thinking:0": true });
+      expect(open).not.toContain("Loading the rest");
+      expect(open).toContain("FICTIONAL whole output");
+      expect(open).toContain("FICTIONAL whole content");
+      expect(open).toContain("FICTIONAL whole thought");
+      expect(open).not.toContain("FICTIONAL output preview…");
+    }
+  });
+});
+
+describe("a host chat's cut command, opened (bundle 1111)", () => {
+  const WHOLE = `cat > /tmp/fictional/run.sh <<'EOF'\n${"echo FICTIONAL step\n".repeat(80)}EOF\nbash /tmp/fictional/run.sh FICTIONAL-last-line`;
+  const cut = { kind: "tool" as const, name: "Run in terminal", tool_id: "bash", summary: "FICTIONAL run", input: "{\"command\":\"cat > /tmp/fictional/run.sh <<'EOF'…\"}", output: "FICTIONAL ok",
+    command: `${WHOLE.slice(0, 256)}…`, command_cut: WHOLE.length, input_cut: JSON.stringify({ command: WHOLE }).length, exit_code: 0, part_ref: "turn-2:0" };
+  const turn: ConversationTurn = { role: "assistant", ts: "2026-01-01T00:00:00.000Z", end_ts: "2026-01-01T00:00:07.000Z", parts: [cut, { kind: "text", text: "FICTIONAL done" }] };
+  const source = { key: "host:m:cmd", image: () => "", toolOutput: async () => "", read: async () => { throw new Error("unused"); },
+    part: async () => ({ ...cut, command_cut: undefined, input_cut: undefined, part_ref: undefined, command: WHOLE, input: JSON.stringify({ command: WHOLE }) }) } as unknown as ChatSource;
+  const shown = (rows: Record<string, boolean>): string => {
+    const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
+    Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
+    const memory = { toggles: new Map<string, boolean | null>([["work", true], ...Object.entries(rows)]), outputs: new Map<string, string>() };
+    try {
+      return renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(ChatSourceContext.Provider, { value: source, children: createElement(ChatRowMemoryContext.Provider, { value: memory, children: createElement(Turn, { paneId: "", turn, live: false, waiting: false, showThinking: true, style: "vscode" }) }) }) }));
+    } finally {
+      if (saved) Object.defineProperty(navigator, "languages", saved);
+      else Reflect.deleteProperty(navigator, "languages");
+    }
+  };
+  const text = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&#x27;/g, "'").replace(/&gt;/g, ">").replace(/&lt;/g, "<");
+
+  it("folded, the row reads Ran and the command's first characters, and the block still counts it; opened, the whole command once read", async () => {
+    forgetWholeParts();
+    const folded = text(shown({}));
+    expect(folded).toContain("Ran 1 command");
+    expect(folded).toContain("Ran cat > /tmp/fictional/run.sh <<'EOF'");
+    expect(folded).not.toContain("FICTIONAL-last-line");
+    expect(text(shown({ "tool:0": true }))).toContain("Loading the rest…");
+    await loadWholePart(source, cut);
+    const open = text(shown({ "tool:0": true }));
+    expect(open).toContain("FICTIONAL-last-line");
+    expect(open).not.toContain("Loading the rest");
   });
 });

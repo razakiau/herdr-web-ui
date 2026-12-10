@@ -5,6 +5,8 @@ import type { ConversationTurn } from "../../shared/protocol.ts";
 import { applyDelta, knownParam, knownQuery, LIVE_ASK, PAGE_MAX_CHARS, prependPage, TAIL_MAX_CHARS } from "../../shared/host-chat-delta.ts";
 import { handleMachineRequest } from "../machine-api.ts";
 import type { MachineManager } from "../machines.ts";
+import { cutRead } from "./chat-parts.ts";
+import { PREVIEW_CHARS } from "../../shared/host-chat-parts.ts";
 import { clearPrefixCache, DELTA_HEADER, DELTA_LEVEL, deltaRead, liveHashes, pageBefore, PREFIX_CACHE_CHARS, PREFIX_CACHE_ENTRIES, prefixCacheSize, prefixHashes, settledParts, takeLivePasses, takePrefixHashed, WindowMoved } from "./chat-delta.ts";
 
 const turnPair = (i: number, words = `FICTIONAL message ${i}`): ConversationTurn[] => [
@@ -483,5 +485,137 @@ describe("a busy chat's poll moves only its running turn's new parts (ZAC-340 pa
       expect(after * 5).toBeLessThan(before);
     }
     console.log(rows.join("\n"));
+  });
+});
+
+describe("every read carries a long turn's hidden bulk as a preview, and its digests are over what it sends (ZAC-340 part 4)", () => {
+  type Part = ConversationTurn["parts"][number];
+  /** Text as little alike as real output and reasoning, so gzip finds no more to fold than it would there. */
+  const noise = (seed: string, chars: number, words = false): string => {
+    const lines: string[] = [];
+    let size = 0;
+    for (let line = 0; size < chars; line++) {
+      const hex = createHash("sha256").update(`${seed}:${line}`).digest("hex");
+      const text = words ? `FICTIONAL the agent weighs option ${hex.slice(0, 6)} against ${hex.slice(6, 12)}, then checks ${hex.slice(12, 20)}.` : `src/fictional/${hex.slice(0, 6)}.ts:${line}: const v${hex.slice(6, 10)} = read("${hex.slice(10, 30)}");`;
+      lines.push(text);
+      size += text.length + 1;
+    }
+    return lines.join("\n").slice(0, chars);
+  };
+  /** A call shaped as the host's: error, input, intention, kind, name, output, past, summary, tool_id. */
+  const call = (i: number, output = 3040, input?: string, state?: "running"): Part => ({
+    kind: "tool", name: "Run in terminal", tool_id: "bash", summary: `FICTIONAL step ${i}`,
+    input: input ?? JSON.stringify({ command: `fictional-command --step ${i}`, description: noise(`d${i}`, 200, true) }),
+    output: state ? "" : noise(`o${i}`, output), error: false, intention: `FICTIONAL checking step ${i}`,
+    ...(state ? { state } : { past: `Ran step ${i}` }),
+  } as Part);
+  const thought = (i: number, chars = 1490): Part => ({ kind: "thinking", text: noise(`r${i}`, chars, true) });
+  /** A chat of `pairs` idle host turns, then one whose answer is `parts`; busy while its last call runs. */
+  const chatOf = (parts: Part[], busy: boolean, pairs = 3): HostChatRead =>
+    chatRead(pairs + 1, { busy, status: busy ? "working" : "idle", turns: [...chatRead(pairs).turns, turnPair(pairs, "FICTIONAL do the work")[0]!, { role: "assistant", ts: null, parts } as ConversationTurn] });
+  /** A running turn: reasoning before each call, `done` calls done, one running, then streaming text. */
+  const running = (done: number): HostChatRead => chatOf([
+    ...Array.from({ length: done }, (_, i) => [thought(i), call(i)]).flat(), call(done, 0, undefined, "running"), { kind: "text", text: `FICTIONAL thinking ${done}` },
+  ], true);
+  /** What the bridge sends: its read cut, then answered (routes.ts readChat, newestRead). */
+  const sent = (read: HostChatRead, query = new URLSearchParams({ live: LIVE_ASK })) => deltaRead(cutRead(read), query);
+  const asked = (held: HostChatRead, extra: Record<string, string> = {}) => new URLSearchParams({ ...knownQuery(held.base!), commands: held.commands_hash!, ...extra });
+  const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("base64url").slice(0, 22);
+
+  it("cuts a call's output and input, and reasoning, past CUT_OVER only, with their lengths and a ref by host turn and index", () => {
+    const big = JSON.stringify({ filePath: "/tmp/fictional/x.ts", content: noise("c", 41_000) });
+    const read = cutRead(chatOf([thought(0), thought(1, 900), call(0), call(1, 800), call(2, 800, big), { kind: "text", text: noise("t", 5000, true) }], false));
+    const parts = read.turns.at(-1)!.parts;
+    expect(parts[0]).toMatchObject({ text_cut: 1490, part_ref: "t3:0" });
+    expect((parts[0] as { text: string }).text).toHaveLength(PREVIEW_CHARS + 1);
+    expect(parts[1]).toEqual(thought(1, 900));
+    expect(parts[2]).toMatchObject({ output_cut: 3040, part_ref: "t3:2" });
+    expect(parts[2]).not.toHaveProperty("input_cut");
+    expect(parts[3]).toEqual(call(1, 800));
+    expect(parts[4]).toMatchObject({ input_cut: big.length, part_ref: "t3:4" });
+    expect(JSON.parse((parts[4] as { input: string }).input).filePath).toBe("/tmp/fictional/x.ts");
+    // an answer's words are never cut, nor a user's turn
+    expect(parts[5]).toEqual({ kind: "text", text: noise("t", 5000, true) });
+    expect(read.turns.slice(0, -1)).toEqual(chatOf([], false).turns.slice(0, -1));
+  });
+
+  it("a read's base and live digests are over the cut turns it sends", () => {
+    const answer = sent(running(6));
+    expect(answer.turns).toEqual(cutRead(running(6)).turns);
+    expect(answer.base!.hash).toBe(sha(answer.turns.slice(0, answer.base!.n)));
+    const live = answer.base!.live!;
+    expect(live.hash).toBe(sha([answer.turns.slice(answer.base!.n, answer.base!.n + live.turn), answer.turns[answer.base!.n + live.turn]!.parts.slice(0, live.parts)]));
+  });
+
+  it("delta and live delta merges, cut, are the full cut read, deep equal: poll by poll, through the end of the turn, and from a tail", () => {
+    let held = applyDelta(null, sent(running(4)))!;
+    for (let done = 5; done < 12; done++) {
+      const answer = sent(running(done), asked(held));
+      expect(answer.delta).toEqual({ from: 6, at: 7, parts: held.base!.live!.parts });
+      held = applyDelta(held, answer)!;
+      expect(held).toEqual(sent(running(done)));
+    }
+    // the turn ends, idle: a live delta to the idle read; then a new host turn, a prefix delta
+    const ended = chatOf(running(12).turns.at(-1)!.parts.map((part) => part.kind === "tool" && part.state === "running" ? call(12) : part), false);
+    held = applyDelta(held, sent(ended, asked(held)))!;
+    expect(held).toEqual(sent(ended));
+    const next = chatRead(5, { turns: [...ended.turns, ...turnPair(4, "FICTIONAL next")] });
+    const answer = sent(next, asked(held));
+    expect(answer.delta).toEqual({ from: 8 });
+    expect(applyDelta(held, answer)).toEqual(sent(next));
+    // a tail of a long chat, then its delta
+    const long = (done: number) => { const read = running(done); const pairs = 30; return { ...read, turns: [...chatRead(pairs).turns, ...read.turns.slice(-2)], message_ids: Array.from({ length: pairs + 1 }, (_, i) => `t${i}`) }; };
+    let tail = applyDelta(null, sent(long(5), new URLSearchParams({ tail: "1", live: LIVE_ASK })))!;
+    expect(tail.offset).toBeGreaterThan(0);
+    const step = sent(long(7), asked(tail, { tail: "1" }));
+    expect(step.delta).toMatchObject({ at: 61 });
+    tail = applyDelta(tail, step)!;
+    expect(tail.turns).toEqual(cutRead(long(7)).turns.slice(tail.offset));
+  });
+
+  it("a held uncut read (a bridge before bundle 1110) is never joined to cut parts: a prefix or live that held them does not match", () => {
+    // the running turn held uncut: its live does not match, the turn comes again, cut
+    const held = applyDelta(null, deltaRead(running(5), new URLSearchParams({ live: LIVE_ASK })))!;
+    const answer = sent(running(6), asked(held));
+    expect(answer.delta).toEqual({ from: 6 });
+    expect(applyDelta(held, answer)).toEqual(sent(running(6)));
+    // an ended long turn held uncut in the prefix: no delta, the whole read
+    const ended = chatOf(running(6).turns.at(-1)!.parts.slice(0, -2), false);
+    const idle = applyDelta(null, deltaRead(ended, new URLSearchParams({ live: LIVE_ASK })))!;
+    const again = sent(ended, asked(idle));
+    expect(again.delta).toBeUndefined();
+    expect(applyDelta(idle, again)).toEqual(sent(ended));
+  });
+
+  it("measures a long turn shaped as the measured one: 104 calls, 69 reasoning parts, 1 answer (printed: before / after)", () => {
+    // 2026-12-10's astrolabe turn: 104 calls 409 KB (the largest 41 KB), 69 reasoning parts 103 KB, 518 KB raw
+    const big = JSON.stringify({ filePath: "/tmp/fictional/big.ts", content: noise("big", 40_400) });
+    const parts: Part[] = [
+      ...Array.from({ length: 69 }, (_, i) => [thought(i), call(i)]).flat(),
+      ...Array.from({ length: 34 }, (_, i) => call(69 + i)), call(103, 400, big),
+      { kind: "text", text: noise("answer", 1200, true) },
+    ];
+    const read = chatOf(parts, false, 0);
+    const turn = read.turns.at(-1)!;
+    expect([turn.parts.filter((part) => part.kind === "tool").length, turn.parts.filter((part) => part.kind === "thinking").length]).toEqual([104, 69]);
+    const kb = (n: number) => `${(n / 1024).toFixed(1)} KB`;
+    const gzip = (value: unknown) => Bun.gzipSync(JSON.stringify(value)).length;
+    const size = (value: unknown) => JSON.stringify(value).length;
+    const tools = (value: ConversationTurn) => value.parts.filter((part) => part.kind === "tool");
+    const thoughts = (value: ConversationTurn) => value.parts.filter((part) => part.kind === "thinking");
+    const before = deltaRead(read, new URLSearchParams({ tail: "1" }));
+    const after = sent(read, new URLSearchParams({ tail: "1" }));
+    const cutTurn = after.turns.at(-1)!;
+    const rows = [
+      "| what | raw before | raw after | gzip before | gzip after |", "|---|---:|---:|---:|---:|",
+      `| 104 tool parts | ${kb(size(tools(turn)))} | ${kb(size(tools(cutTurn)))} | ${kb(gzip(tools(turn)))} | ${kb(gzip(tools(cutTurn)))} |`,
+      `| 69 thinking parts | ${kb(size(thoughts(turn)))} | ${kb(size(thoughts(cutTurn)))} | ${kb(gzip(thoughts(turn)))} | ${kb(gzip(thoughts(cutTurn)))} |`,
+      `| the turn | ${kb(size(turn))} | ${kb(size(cutTurn))} | ${kb(gzip(turn))} | ${kb(gzip(cutTurn))} |`,
+      `| first open (tail read) | ${kb(size(before))} | ${kb(size(after))} | ${kb(gzip(before))} | ${kb(gzip(after))} |`,
+      `| one part opened (chat/part, the 41 KB call) | | ${kb(size({ part: call(103, 400, big) }))} | | ${kb(gzip({ part: call(103, 400, big) }))} |`,
+    ];
+    console.log(rows.join("\n"));
+    expect(size(turn)).toBeGreaterThan(500 * 1024);
+    expect(gzip(after) * 4).toBeLessThan(gzip(before));
   });
 });

@@ -6,6 +6,7 @@ import { neverFolded, toolGroupSummary, toolKind, turnStyle } from "./toolGroupS
 import { toolIcon } from "./toolIcons.ts";
 import { BookOpen, CircleSlash, CircleX, Pencil, Plug, Search, SquareTerminal, Wrench } from "lucide-react";
 import { McpIcon } from "../components/McpIcon.tsx";
+import { cutPart } from "../../server/agent-host/chat-parts.ts";
 
 type Tool = Extract<ConversationPart, { kind: "tool" }>;
 const en = (key: string, vars?: Record<string, string | number>) => translate("en", key, vars);
@@ -164,5 +165,27 @@ describe("toolGroupSummary outcomes", () => {
     expect(neverFolded(tool("bash", { command: "a" }, { state: "awaiting" }))).toBe(true);
     expect(neverFolded(tool("bash", { command: "a" }, { state: "running" }))).toBe(false);
     expect(toolIcon("command", "skipped")).toBe(CircleSlash);
+  });
+});
+
+describe("a host chat's cut calls (ZAC-340 part 4)", () => {
+  it("sum up as the whole calls do, their kinds, files and queries read from the cut input", () => {
+    const long = "FICTIONAL long text ".repeat(200);
+    const out = "FICTIONAL output line\n".repeat(200);
+    const calls = [
+      tool("bash", { command: "make test", description: long }, { output: out, command: `make test && ${long}` }),
+      tool("view", { path: "/tmp/fictional/a.ts", view_range: [1, 400] }, { output: out }),
+      tool("create", { path: "/tmp/fictional/b.ts", file_text: long }, { edits: [{ path: "/tmp/fictional/b.ts", added: 200, removed: 0 }] }),
+      tool("grep", { pattern: "FICTIONAL", path: "/tmp/fictional", glob: long }, { output: out }),
+      tool("apply_patch", `*** Begin Patch\n*** Add File: c.ts\n+${long}\n*** End Patch`),
+      tool("copilot_multiReplaceString", { replacements: [{ filePath: "/tmp/fictional/d.ts", oldString: long, newString: long }] }),
+      tool("mcp_fictional_search", { query: "FICTIONAL", context: long }, { output: out }),
+    ];
+    const cut = calls.map((part, index) => cutPart(part, `turn-1:${index}`));
+    expect(cut.filter((part) => "part_ref" in part).length).toBe(6);
+    expect(cut.map((part) => toolKind(part as Tool))).toEqual(calls.map(toolKind));
+    expect(toolGroupSummary(cut, en)).toEqual(toolGroupSummary(calls, en));
+    // the patch no edit list stands for keeps its input: its files are counted from it
+    expect(cut[4]).toBe(calls[4]);
   });
 });

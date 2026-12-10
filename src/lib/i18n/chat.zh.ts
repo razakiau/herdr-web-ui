@@ -127,6 +127,8 @@ export const CHAT_ZH: Record<string, string> = {
   "Show the whole output ({size} characters)": "显示完整输出（{size} 个字符）",
   "Loading the whole output…": "正在加载完整输出…",
   "Couldn't load the whole output — retry": "无法加载完整输出。重试",
+  "Loading the rest…": "正在加载其余内容…",
+  "Couldn't load the rest": "无法加载其余内容",
   "running": "运行中",
   "done": "完成",
   "cancelled": "已取消",

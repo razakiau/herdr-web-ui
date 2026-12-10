@@ -9,7 +9,8 @@
  */
 import type { HostChatRead, HostEditDiff } from "../../shared/host-chats.ts";
 import { machinePath, paneStorageId } from "../../shared/machines.ts";
-import type { ConversationResponse, ConversationTurn } from "../../shared/protocol.ts";
+import type { ConversationPart, ConversationResponse, ConversationTurn } from "../../shared/protocol.ts";
+import { PART_ROUTE, type HostChatPart } from "../../shared/host-chat-parts.ts";
 import { ApiError, getJson, type ConversationPageQuery } from "./api.ts";
 import { fetchHostChat, fetchHostChatPage, firstHeldTurn, flushHostChat, storedHostChat, onHostChatMessage, onHostChatResume, resumeHost, watchHostChat } from "./hostChats.ts";
 import type { MachineApi } from "./machineContext.tsx";
@@ -29,6 +30,8 @@ export interface ChatSource {
   subagentTurns?(chat: string): Promise<ConversationTurn[]>;
   /** host: Try Again on the latest turn's resumable error (chat/turnResume) */
   resume?(): Promise<void>;
+  /** host: a part the read sent cut (its `part_ref`), whole (GET host-chats/chat/part, ZAC-340 part 4) */
+  part?(ref: string, signal?: AbortSignal): Promise<ConversationPart>;
   /** host: one edit's two sides, by the ref its tool part lists it under */
   editDiff?(ref: string, signal?: AbortSignal): Promise<HostEditDiff>;
   /** host: the newest page from the read this device kept (ZAC-340), shown until the network answers; null when none */
@@ -242,6 +245,7 @@ export function hostSource(machineId: string, session: string, options: { keep?:
     },
     toolOutput: async (ref, signal) => (await getJson<{ output: string }>(machinePath(machineId, `host-chats/tool-output?${query(ref)}`), { signal })).output,
     editDiff: (ref, signal) => getJson<HostEditDiff>(machinePath(machineId, `host-chats/edit-diff?${query(ref)}`), { signal }),
+    part: async (ref, signal) => (await getJson<HostChatPart>(machinePath(machineId, `host-chats/${PART_ROUTE}?${query(ref)}`), { signal })).part,
     // one lease however many hold it (StrictMode mounts an effect twice): asked at once, renewed
     // every 30 s; a chat no longer shown lets it run out
     watch(enabled) {
