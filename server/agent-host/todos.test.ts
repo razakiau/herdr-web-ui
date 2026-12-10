@@ -90,6 +90,19 @@ describe("readSessionTodos", () => {
     expect(readSessionTodos(`ahp-chat:/${CHAT}`, home, agentDirs)).toMatchObject([{ id: "t1", title: "FICTIONAL plan", status: "in_progress" }]);
   });
 
+  test("finds a session's other chat's todos through its parent's peerChats (ZAC-366)", () => {
+    const PEER = "4b1d2c3e-5f60-4718-892a-0b1c2d3e4f50";
+    store(UUID, [SCHEMA, "INSERT INTO todos (id, title) VALUES ('h1', 'FICTIONAL handoff step')"]);
+    const agentDirs = [join(home, "agentSessionData")];
+    mkdirSync(join(agentDirs[0]!, CHAT), { recursive: true });
+    const db = new Database(join(agentDirs[0]!, CHAT, "session.db"));
+    db.run("CREATE TABLE session_metadata (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
+    db.run("INSERT INTO session_metadata (key, value) VALUES ('peerChats', ?)", [JSON.stringify([{ uri: `ahp-chat:/${PEER}`, providerData: JSON.stringify({ sdkSessionId: UUID }), origin: { kind: "user" } }])]);
+    db.close();
+    expect(readSessionTodos(`ahp-chat:/${PEER}`, home, agentDirs)).toMatchObject([{ id: "h1", title: "FICTIONAL handoff step", status: "pending" }]);
+    expect(readSessionTodos(`ahp-chat://${PEER}/${Buffer.from(`copilotcli:/${CHAT}`).toString("base64url")}`, home, agentDirs)).toMatchObject([{ id: "h1" }]);
+  });
+
   test("a VS Code store that names no uuid, or isn't JSON, leads nowhere", () => {
     const agentDirs = [join(home, "agentSessionData")];
     // a store outside session-state, which a name that isn't a uuid could reach
