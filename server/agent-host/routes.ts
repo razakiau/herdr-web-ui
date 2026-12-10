@@ -18,6 +18,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ActionType,
+  ChatInteractivity,
   ChatSourceKind,
   ChatInputAnswerState,
   ChatInputAnswerValueKind,
@@ -2167,8 +2168,36 @@ async function markArchived(call: Call): Promise<Response> {
   const session = sessionOf(call.body);
   const isArchived = flag(call.body["archived"], "archived");
   const { channel } = await watched(call, session);
+  if (isArchived && !isFork(call.host, session)) {
+    const inside = openChatsInside(call.host, session);
+    if (inside.length > 0) return nestedChatsOpen(inside, "archiving this chat would make {it} read-only too. Archive {that} first.");
+  }
   archive(call.host, session, channel, isArchived);
   return jsonResponse({ ok: true });
+}
+
+/**
+ * The other chats a user can still talk to in a session (ZAC-366): VS Code 1.150's create_session
+ * (relationship currentSession) makes its chat inside the session, beside the default one. The
+ * session's archived flag makes every chat in it read-only (the host's TurnAdmission: "This session
+ * is archived and read-only"): an archived chat, a read-only one (a subagent's) or a hidden worker
+ * loses nothing by it. disposeSession tears every chat in it down, an archived one too (`archivedToo`).
+ */
+function openChatsInside(host: AgentHost, session: string, archivedToo = false): string[] {
+  const summary = host.summaries().find((each) => each.resource === session);
+  if (!summary) return [];
+  return (summary.chats ?? [])
+    .filter((chat) => chat.resource !== summary.defaultChat && (archivedToo || ((chat.status ?? 0) & 64) === 0)
+      && chat.interactivity !== ChatInteractivity.ReadOnly && chat.interactivity !== ChatInteractivity.Hidden)
+    .map((chat) => chat.title.trim() || "Untitled chat");
+}
+
+/** 409 naming the chats inside a session that an action on its default chat would take down with it. */
+function nestedChatsOpen(titles: string[], consequence: string): Response {
+  const one = titles.length === 1;
+  const names = titles.map((title) => `"${title}"`).join(", ");
+  const words = consequence.replace("{it}", one ? "it" : "them").replace("{that}", one ? "that chat" : "those chats");
+  return conflictResponse("nested_chats_open", `${names} ${one ? "is a chat" : "are chats"} inside this one; ${words}`);
 }
 
 function archive(host: AgentHost, session: string, channel: string, isArchived: boolean): void {
@@ -2192,6 +2221,11 @@ async function deleteChat(call: Call): Promise<Response> {
   const session = sessionOf(call.body);
   connected(call.host);
   if (!known(call.host, session)) missing();
+  // disposeSession tears down every chat in the session: a user's chat inside it, archived or not, is not deleted with it
+  if (!isFork(call.host, session)) {
+    const inside = openChatsInside(call.host, session, true);
+    if (inside.length > 0) return nestedChatsOpen(inside, "deleting this chat would delete {it} too. Delete {that} first.");
+  }
   // a running turn is cancelled first; a listed chat the host will not open (an old one) is disposed all the same
   const open = await watched(call, session).catch((error: unknown) => {
     if (error instanceof Refusal && error.response.status === 404) return null;
