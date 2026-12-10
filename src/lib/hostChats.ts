@@ -17,7 +17,7 @@ import type { HandoffJob, HandoffState, HostAgent, HostAnswer, HostAsyncAnswer, 
 import { ApiError, assertAttachable, base64FromBytes, getJson, getJsonSized } from "./api.ts";
 import { currentLocale, type Translate } from "./i18n.ts";
 import { daysBack } from "./hostChatGroups.ts";
-import { applyDelta, COMMANDS_PARAM, knownQuery, PAGE_PARAM, prependPage, TAIL_PARAM, type HostChatPage } from "../../shared/host-chat-delta.ts";
+import { applyDelta, COMMANDS_PARAM, knownQuery, LIVE_ASK, LIVE_PARAM, PAGE_PARAM, prependPage, TAIL_PARAM, type HostChatPage } from "../../shared/host-chat-delta.ts";
 import { indexedDbReadStore, parseStoredRead, STORED_READ_MAX_BYTES, type HostReadStore } from "./hostChatStore.ts";
 
 export async function fetchHostChats(machineId: string): Promise<HostChatRow[]> {
@@ -113,6 +113,8 @@ export async function fetchHostChat(machineId: string, session: string, before?:
     // nothing that joins: only the chat's last turns, the older ones paged in as the user scrolls (fetchHostChatPage)
     const sent: Record<string, string> = { [TAIL_PARAM]: "1" };
     if (prev?.read.base) Object.assign(sent, knownQuery(prev.read.base));
+    // a busy chat's polls then move only its running turn's new parts: ask for a `live` to send back
+    sent[LIVE_PARAM] ??= LIVE_ASK;
     // commands held: their digest; none held (a first open's tail deferred them): the answer brings them
     if (prev?.read.commands_hash && !prev.read.commands_deferred) sent[COMMANDS_PARAM] = prev.read.commands_hash;
     const { body: answer, size: answered } = await ask(sent);
@@ -122,13 +124,14 @@ export async function fetchHostChat(machineId: string, session: string, before?:
     let full = joins ? applyDelta(prev?.read ?? null, answer) : null;
     // what the full read weighs, without serializing all of it: the kept read less the turns the
     // delta replaces, plus the turns it brings (both a tail: none for an unchanged idle chat, the
-    // last host turn for a busy one); write() puts the real size back whenever it serializes
+    // last host turn for a busy one, or its new parts alone); write() puts the real size back whenever it serializes
+    const replaced = full === null ? 0 : full.turns.length - answer.turns.length;
     let size = answer.delta !== undefined && prev && full
-      ? Math.max(0, prev.size - JSON.stringify(prev.read.turns.slice(full.turns.length - answer.turns.length)).length + JSON.stringify(answer.turns).length)
+      ? Math.max(0, prev.size - JSON.stringify(prev.read.turns.slice(replaced)).length + JSON.stringify(full.turns.slice(replaced)).length)
       : answered;
     if (full === null) {
       forgetKept(key);
-      const again = await ask({ [TAIL_PARAM]: "1" });
+      const again = await ask({ [TAIL_PARAM]: "1", [LIVE_PARAM]: LIVE_ASK });
       full = applyDelta(null, again.body) ?? again.body;
       // read again with nothing known, the tail defers the "/" list: the one held stands in (still
       // deferred, so the next read asks for it), else the screen's list would go empty meanwhile
